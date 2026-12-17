@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.5
+// @version      1.2.6
 // @description  嗅探并下载视频，按原始比例预览。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
@@ -1613,6 +1613,10 @@
             .vrd-error { color: #fca5a5; }
             .vrd-download-status { margin: 9px 0 0; padding: 8px 10px; border: 1px solid rgba(184,255,90,.22); border-radius: 9px; color: #dff7c2; background: rgba(184,255,90,.07); font-size: 12px; line-height: 1.45; }
             .vrd-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+            .vrd-fit { width: min(440px, calc(100vw - 32px)); padding: 18px; overflow: auto; font-size: 14px; line-height: 1.55; }
+            .vrd-fit p { margin: 10px 0; overflow-wrap: anywhere; }
+            .vrd-fit label { display: flex; align-items: center; gap: 6px; }
+            .vrd-fit input { width: 6em; padding: 8px; background: #070c1a; color: inherit; border: 1px solid #8291a8; border-radius: 8px; font-size: 16px; }
             .vrd-footer { padding: 11px 20px 13px; border-top: 1px solid rgba(148,163,184,.12); color: #74839a; font-size: 11px; line-height: 1.45; }
             .vrd-toast { pointer-events: none; position: fixed; right: 0; bottom: 72px; max-width: min(360px, calc(100dvw - 28px)); padding: 10px 13px; border: 1px solid rgba(184,255,90,.32); border-radius: 11px; color: #eaf7dc; background: #152018; box-shadow: 0 12px 30px rgba(2,6,23,.38); font-size: 13px; animation: vrd-toast-in .18s ease-out; }
             .vrd-toast[data-in-dialog="true"] { position: absolute; right: 14px; bottom: 14px; z-index: 5; }
@@ -1847,6 +1851,12 @@
                 const extButton = actionButton('1DM 外部下载');
                 extButton.addEventListener('click', () => openInExternalDownloader(item));
                 actions.append(videoButton, playButton, extButton);
+            }
+
+            if (fitInputName(item)) {
+                const fitButton = actionButton('适配外部播放器');
+                fitButton.addEventListener('click', () => openFitDialog(item));
+                actions.append(fitButton);
             }
 
             if (item.kind === 'hls' || item.kind === 'dash') {
@@ -2086,7 +2096,10 @@
                     item.removeTemp = opfs.remove;
                     prepareBrowserDownload(item, file.slice(0, file.size, plan.mime), outputName);
                     opfs = null;
-                } else item.downloadMessage = `视频已保存，共 ${plan.segmentCount} 个分片。`;
+                } else {
+                    item.readyDownloadName = outputName;
+                    item.downloadMessage = `视频已保存，共 ${plan.segmentCount} 个分片。`;
+                }
             } else {
                 prepareBrowserDownload(item, new Blob(chunks, { type: plan.mime }), outputName);
             }
@@ -2599,6 +2612,79 @@
         document.documentElement.append(anchor);
         anchor.click();
         anchor.remove();
+    }
+
+    function fitInputName(item) {
+        if (item.drm || item.live || item.downloadState) return '';
+        if (item.kind === 'video' && extensionForItem(item) === 'mp4') return displayFilename(item);
+        if (item.kind === 'hls' && !item.sources.has('HLS 音轨') && !item.sources.has('HLS I-Frame')
+            && /\.(mp4|ts)$/i.test(item.readyDownloadName)) return item.readyDownloadName;
+        return '';
+    }
+
+    function createFitExport(item, width, height) {
+        const name = fitInputName(item);
+        if (!name || ![width, height].every(n => Number.isInteger(n) && n >= 16 && n <= 4096 && n % 2 === 0)) return null;
+        // Only local basenames, never page URLs, shell expansions or arbitrary arguments.
+        const input = /^[a-zA-Z0-9_\u4e00-\u9fff][a-zA-Z0-9_. \u4e00-\u9fff-]*\.(mp4|ts)$/i.test(name)
+            ? name : (item.kind === 'hls' && /\.ts$/i.test(name) ? 'input.ts' : 'input.mp4');
+        const output = `${input.replace(/\.\w+$/, '')}-fit-${width}x${height}.mp4`;
+        const filter = `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2:reset_sar=1,crop=${width}:${height}`;
+        const command = `ffmpeg -n -i "./${input}" -map 0:V:0 -map "0:a?" -vf "${filter}" -c:v libx264 -crf 16 -pix_fmt yuv420p -fps_mode passthrough -c:a copy -movflags +faststart "./${output}"`;
+        return { input, command };
+    }
+
+    function openFitDialog(item) {
+        const name = fitInputName(item);
+        if (!name) return;
+        const dialog = createElement('dialog', 'vrd-dialog vrd-fit');
+        dialog.setAttribute('closedby', 'any');
+        dialog.setAttribute('aria-label', '适配外部播放器');
+        const fields = createElement('div', 'vrd-actions');
+        const dimensions = ['宽', '高'].map(text => {
+            const label = createElement('label', '', text);
+            const input = createElement('input');
+            Object.assign(input, { type: 'number', inputMode: 'numeric', required: true, min: '16', max: '4096', step: '2' });
+            label.append(input);
+            fields.append(label);
+            return input;
+        });
+        const actions = createElement('div', 'vrd-actions');
+        const cancel = actionButton('取消');
+        const copy = actionButton('复制 FFmpeg 命令', true);
+        const getPlan = () => createFitExport(item, ...dimensions.map(input => input.valueAsNumber));
+        const close = () => {
+            dialog.close?.();
+            dialog.remove();
+        };
+        cancel.addEventListener('click', close);
+        copy.addEventListener('click', () => {
+            const plan = getPlan();
+            if (!plan) return;
+            close();
+            copyText(plan.command, '已复制，请在原件目录运行 FFmpeg');
+        });
+        actions.append(cancel, copy);
+        const instructions = createElement('p');
+        const update = () => {
+            const plan = getPlan();
+            copy.disabled = !plan;
+            instructions.textContent = plan
+                ? `先保存原件${plan.input === name ? '，确认文件名为' : '并重命名为'} ${plan.input}，在该目录运行命令。`
+                : '请输入 16 至 4096 的偶数，例如 552 × 428。';
+        };
+        fields.addEventListener('input', update);
+        update();
+        dialog.append(createElement('strong', '', '适配外部播放器 · 本地 FFmpeg 8+'),
+            createElement('p', '', '仅用于播放器等比留空。输入播放区域的宽和高（像素，含黑边，不含工具栏）。'),
+            fields, instructions,
+            createElement('p', '', '等比缩放后居中裁切，左右留空时会裁掉上下画面。视频有损重编码，耗时耗电；音轨复制，另存 MP4，不覆盖原件。'),
+            actions);
+        installDialogLightDismiss(dialog);
+        dialog.addEventListener('close', () => dialog.remove());
+        ui.shadow.append(dialog);
+        if (typeof dialog.showModal === 'function') dialog.showModal();
+        else dialog.setAttribute('open', '');
     }
 
     function createFfmpegCommand(item) {

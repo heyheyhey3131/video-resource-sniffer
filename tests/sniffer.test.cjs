@@ -5,6 +5,51 @@ const { setTimeout: wait } = require('node:timers/promises');
 const { load, playlist } = require('./harness.cjs');
 
 const vod = '#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:2,\ns.ts';
+test('player fit is opt-in, local-only and never embeds URL or shell syntax', () => {
+    const a = load();
+    const item = a.upsertResource({ url: 'https://video.twimg.com/tweet_video/clip.mp4?private=hidden' });
+    const plan = a.createFitExport(item, 552, 428);
+    assert.equal(plan.input, 'clip.mp4');
+    assert.doesNotMatch(plan.command, /hidden|https:/);
+    assert.match(plan.command, /-n -i "\.\/clip\.mp4"/);
+    assert.match(plan.command, /clip-fit-552x428\.mp4/);
+    assert.equal(item.url, 'https://video.twimg.com/tweet_video/clip.mp4?private=hidden');
+    for (const w of [NaN, 0, 3, 553, 552.5, 5000, '552;exit']) assert.equal(a.createFitExport(item, w, 428), null);
+    item.filename = '$(bad)%var%`cmd`.mp4';
+    const safe = a.createFitExport(item, 552, 428);
+    assert.equal(safe.input, 'input.mp4');
+    assert.doesNotMatch(safe.command, /bad|var|cmd/);
+    item.drm = true;
+    assert.equal(a.createFitExport(item, 552, 428), null);
+});
+
+test('X HLS variants require a saved video, never a master, audio rendition or protected stream', async () => {
+    const a = load({ fetch: async () => new Response('part') });
+    for (const type of ['ext_tw_video', 'amplify_video']) {
+        const root = `https://video.twimg.com/${type}/123/`;
+        const master = a.upsertResource({ url: root + 'master.m3u8' });
+        a.parseHlsManifest(master, `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,NAME="aac",URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720
+high.m3u8`);
+        const fit = item => a.createFitExport(item, 640, 480);
+        assert.equal(fit(master), null);
+        for (const name of ['low', 'high', 'audio']) {
+            const variant = a.resources.get(root + name + '.m3u8');
+            assert.equal(fit(variant), null);
+            a.parseHlsManifest(variant, '#EXTM3U\n' + vod.replace('s.ts', 's.m4s'));
+            await a.downloadHlsVideo(variant);
+            assert.equal(variant.readyDownloadBlob.size, 4);
+            if (name === 'audio') assert.equal(fit(variant), null);
+            else assert.equal(fit(variant).input, `${name}.mp4`);
+            a.releasePreparedDownload(variant);
+            assert.equal(fit(variant), null);
+        }
+    }
+});
+
 test('URL normalization, fragments, escaped queries and duplicate sources', () => {
     const a = load();
     a.extractMediaUrls(String.raw`["https:\/\/cdn.test\/v.mp4?a=1\u0026b=2","../a.mov","./b.webm","https%3A%2F%2Fcdn.test%2Fa.m3u8"]`, 'https://cdn.test/sub/x.json');
