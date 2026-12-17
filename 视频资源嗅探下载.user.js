@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.6
-// @description  嗅探并下载视频，按原始比例预览。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
+// @version      1.2.7
+// @description  嗅探并下载视频，支持原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
 // @homepage     https://github.com/heyheyhey3131/video-resource-sniffer
@@ -1576,11 +1576,12 @@
             .vrd-fullscreen-icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
             .vrd-badge { position: absolute; inset: -5px -5px auto auto; min-width: 18px; height: 18px; padding: 0 4px; display: none; place-items: center; border: 2px solid #fff; border-radius: 999px; color: #fff; background: #ef4444; font-size: 9px; font-weight: 800; line-height: 1; }
             .vrd-badge[data-visible="true"] { display: grid; }
-            .vrd-dialog { pointer-events: auto; width: min(720px, calc(100dvw - 28px)); max-width: none; max-height: min(82dvh, 760px); margin: auto; padding: 0; border: 1px solid rgba(148,163,184,.34); border-radius: 22px; color: #e7edf8; background: #0c1325; box-shadow: 0 28px 90px rgba(2,6,23,.58); overflow: hidden; }
-            .vrd-dialog::backdrop { background: rgba(3,7,18,.66); backdrop-filter: blur(4px); }
-            .vrd-panel { display: flex; flex-direction: column; max-height: min(82dvh, 760px); }
-            .vrd-dialog[data-fullscreen="true"] { width: 100dvw; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; }
-            .vrd-dialog[data-fullscreen="true"] .vrd-panel { height: 100dvh; max-height: none; }
+            .vrd-dialog { pointer-events: auto; width: 92vw; width: calc(100vw - 28px); max-width: 720px; max-height: 82vh; margin: auto; padding: 0; border: 1px solid rgba(148,163,184,.34); border-radius: 22px; color: #e7edf8; background: #0c1325; box-shadow: 0 28px 90px rgba(2,6,23,.58); overflow: hidden; }
+            .vrd-dialog:modal, .vrd-player-dialog:modal { overscroll-behavior: contain; }
+            .vrd-dialog::backdrop { background: rgba(3,7,18,.66); backdrop-filter: blur(4px); overflow: hidden; overscroll-behavior: contain; }
+            .vrd-panel { display: flex; flex-direction: column; max-height: 82vh; }
+            .vrd-dialog[data-fullscreen="true"] { width: 100vw; max-width: none; height: 100vh; max-height: none; margin: 0; border: 0; border-radius: 0; }
+            .vrd-dialog[data-fullscreen="true"] .vrd-panel { height: 100vh; max-height: none; }
             .vrd-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 20px 20px 14px; border-bottom: 1px solid rgba(148,163,184,.16); background: radial-gradient(circle at 15% 0, rgba(142,234,49,.13), transparent 42%); }
             .vrd-heading-wrap { min-width: 0; }
             .vrd-header-actions { display: flex; flex: none; align-items: center; gap: 7px; }
@@ -1618,14 +1619,14 @@
             .vrd-fit label { display: flex; align-items: center; gap: 6px; }
             .vrd-fit input { width: 6em; padding: 8px; background: #070c1a; color: inherit; border: 1px solid #8291a8; border-radius: 8px; font-size: 16px; }
             .vrd-footer { padding: 11px 20px 13px; border-top: 1px solid rgba(148,163,184,.12); color: #74839a; font-size: 11px; line-height: 1.45; }
-            .vrd-toast { pointer-events: none; position: fixed; right: 0; bottom: 72px; max-width: min(360px, calc(100dvw - 28px)); padding: 10px 13px; border: 1px solid rgba(184,255,90,.32); border-radius: 11px; color: #eaf7dc; background: #152018; box-shadow: 0 12px 30px rgba(2,6,23,.38); font-size: 13px; animation: vrd-toast-in .18s ease-out; }
+            .vrd-toast { pointer-events: none; position: fixed; right: 0; bottom: 72px; max-width: 360px; max-width: min(360px, calc(100vw - 28px)); padding: 10px 13px; border: 1px solid rgba(184,255,90,.32); border-radius: 11px; color: #eaf7dc; background: #152018; box-shadow: 0 12px 30px rgba(2,6,23,.38); font-size: 13px; animation: vrd-toast-in .18s ease-out; }
             .vrd-toast[data-in-dialog="true"] { position: absolute; right: 14px; bottom: 14px; z-index: 5; }
             .vrd-visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important; border: 0 !important; clip-path: inset(50%) !important; overflow: hidden !important; white-space: nowrap !important; }
             @keyframes vrd-pulse { 0% { box-shadow: 0 0 0 0 rgba(184,255,90,.62); } 100% { box-shadow: 0 0 0 18px rgba(184,255,90,0); } }
             @keyframes vrd-toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
             @media (max-width: 560px) {
-                .vrd-dialog { width: 100dvw; max-height: 86dvh; margin: auto 0 0; border-radius: 20px 20px 0 0; border-bottom: 0; }
-                .vrd-panel { max-height: 86dvh; }
+                .vrd-dialog { width: 100vw; max-width: none; max-height: 86vh; margin: auto 0 0; border-radius: 20px 20px 0 0; border-bottom: 0; }
+                .vrd-panel { max-height: 86vh; }
                 .vrd-header { padding: 17px 16px 12px; }
                 .vrd-toolbar { padding-inline: 16px; }
                 .vrd-list { padding-inline: 8px; }
@@ -1633,14 +1634,21 @@
                 .vrd-chips { justify-content: flex-start; margin-top: 8px; }
                 .vrd-footer { padding-inline: 16px; }
             }
-            .vrd-player-dialog { pointer-events: auto; width: min(860px, calc(100dvw - 24px)); max-width: none; margin: auto; padding: 0; border: 1px solid rgba(148,163,184,.34); border-radius: 20px; color: #e7edf8; background: #070c1a; box-shadow: 0 30px 100px rgba(0,0,0,.75); overflow: hidden; }
-            .vrd-player-dialog::backdrop { background: rgba(0,0,0,.78); backdrop-filter: blur(6px); }
-            .vrd-player-panel { display: flex; flex-direction: column; width: 100%; }
-            .vrd-player-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid rgba(148,163,184,.15); background: #0c1325; }
-            .vrd-player-title { margin: 0; color: #f8fafc; font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-            .vrd-player-dialog { max-width: calc(75vh * var(--vrd-ratio, 100) + 2px); max-width: calc(75dvh * var(--vrd-ratio, 100) + 2px); }
-            .vrd-player-wrap { position: relative; width: 100%; background: #000; display: flex; justify-content: center; align-items: center; }
-            .vrd-player-video { position: static; width: 100%; height: auto; min-width: 0; max-height: 75vh; max-height: 75dvh; object-fit: contain; outline: none; }
+            .vrd-player-dialog { pointer-events: auto; width: 92vw; max-width: 860px; max-height: 94vh; margin: auto; padding: 0; border: 1px solid rgba(148,163,184,.34); border-radius: 18px; color: #e7edf8; background: #070c1a; box-shadow: 0 30px 100px rgba(0,0,0,.75); overflow: hidden; }
+            .vrd-player-dialog[data-fallback-modal="true"] { position: fixed; top: 50%; left: 50%; margin: 0; transform: translate(-50%, -50%); z-index: 2147483647; }
+            .vrd-player-dialog::backdrop { background: rgba(0,0,0,.78); backdrop-filter: blur(6px); overflow: hidden; overscroll-behavior: contain; }
+            .vrd-player-panel { display: flex; flex-direction: column; width: 100%; min-width: 0; }
+            .vrd-player-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; padding: 10px 14px; border-bottom: 1px solid rgba(148,163,184,.15); background: #0c1325; }
+            .vrd-player-title { flex: 1 1 0; min-width: 0; margin: 0; color: #f8fafc; font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            .vrd-player-controls { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+            .vrd-player-mode-button { height: 32px; padding: 0 9px; border: 1px solid rgba(148,163,184,.28); border-radius: 10px; color: #d9e2f2; background: rgba(255,255,255,.06); font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer; }
+            .vrd-player-mode-button:hover { border-color: rgba(184,255,90,.58); background: rgba(184,255,90,.1); }
+            .vrd-player-mode-button[aria-pressed="true"] { color: #101827; border-color: #a9f455; background: #a9f455; }
+            .vrd-player-wrap { position: relative; display: block; margin: 0 auto; padding: 0; background: #000; overflow: hidden; line-height: 0; }
+            .vrd-player-video { display: block; width: 100%; height: 100%; min-width: 0; margin: 0; padding: 0; object-fit: contain; background: #000; outline: none; }
+            .vrd-player-dialog[data-fit-mode="cover"] .vrd-player-video,
+            .vrd-player-video[data-fit-mode="cover"]:fullscreen,
+            .vrd-player-video[data-fit-mode="cover"]:-webkit-full-screen { object-fit: cover; }
             @media (prefers-reduced-motion: reduce) {
                 .vrd-fab, .vrd-fab[data-flash="true"], .vrd-toast { animation: none; transition: none; }
             }
@@ -2483,6 +2491,86 @@
         }
     }
 
+    function getPlayerViewportSize() {
+        const vv = window.visualViewport;
+        const widths = [
+            window.innerWidth,
+            document.documentElement?.clientWidth,
+            vv?.width
+        ].filter(value => Number.isFinite(value) && value > 0);
+        const heights = [
+            window.innerHeight,
+            document.documentElement?.clientHeight,
+            vv?.height
+        ].filter(value => Number.isFinite(value) && value > 0);
+        return {
+            width: widths.length ? Math.min(...widths) : 360,
+            height: heights.length ? Math.min(...heights) : 640
+        };
+    }
+
+    function computePlayerLayout({
+        viewportWidth,
+        viewportHeight,
+        videoWidth = 0,
+        videoHeight = 0,
+        headerHeight = 57,
+        borderX = 2,
+        borderY = 2,
+        mode = 'contain'
+    }) {
+        const vpW = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 360;
+        const vpH = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 640;
+        const bX = Number.isFinite(borderX) && borderX >= 0 ? borderX : 2;
+        const bY = Number.isFinite(borderY) && borderY >= 0 ? borderY : 2;
+        const bXCeil = Math.ceil(bX);
+        const bYCeil = Math.ceil(bY);
+        const hdrH = Number.isFinite(headerHeight) && headerHeight > 0 ? Math.ceil(headerHeight) : 57;
+        const marginX = vpW > 200 ? 24 : 8;
+        const marginY = vpH > 200 ? 24 : 8;
+        const maxDialogW = Math.max(1, Math.min(860, Math.floor(vpW - marginX)));
+        const maxDialogH = Math.max(1, Math.floor(vpH - marginY));
+        const maxVideoW = Math.max(1, maxDialogW - bXCeil);
+        const maxVideoH = Math.max(1, maxDialogH - bYCeil - hdrH);
+        const ratio = (Number.isFinite(videoWidth) && videoWidth > 0 && Number.isFinite(videoHeight) && videoHeight > 0)
+            ? videoWidth / videoHeight
+            : (16 / 9);
+        const fitMode = mode === 'cover' ? 'cover' : 'contain';
+
+        let videoW;
+        let videoH;
+        if (fitMode === 'cover') {
+            videoW = maxVideoW;
+            videoH = maxVideoH;
+        } else if (maxVideoW / maxVideoH > ratio) {
+            videoH = maxVideoH;
+            videoW = Math.max(1, Math.min(maxVideoW, Math.floor(videoH * ratio)));
+        } else {
+            videoW = maxVideoW;
+            const exactH = videoW / ratio;
+            const ceiledH = Math.ceil(exactH);
+            if (ceiledH <= maxVideoH) {
+                videoH = Math.max(1, ceiledH);
+            } else {
+                videoH = maxVideoH;
+                videoW = Math.max(1, Math.min(maxVideoW, Math.floor(videoH * ratio)));
+            }
+        }
+
+        const dialogW = Math.min(maxDialogW, Number((videoW + bX).toFixed(3)));
+        const dialogH = Math.min(maxDialogH, Number((hdrH + videoH + bY).toFixed(3)));
+        return {
+            fitMode,
+            ratio,
+            maxDialogW,
+            maxDialogH,
+            dialogW,
+            dialogH,
+            videoW,
+            videoH
+        };
+    }
+
     function openVideoPlayerModal(item, overrideUrl = '') {
         if (!IS_TOP_FRAME || !ui) return;
         const playUrl = overrideUrl || item.readyDownloadUrl || item.url;
@@ -2490,26 +2578,86 @@
 
         ui.closePlayer?.();
         const playerDialog = createElement('dialog', 'vrd-player-dialog');
+        playerDialog.setAttribute('closedby', 'any');
         playerDialog.setAttribute('aria-label', '视频在线播放');
+        playerDialog.dataset.fitMode = 'contain';
 
         const panel = createElement('div', 'vrd-player-panel');
         const header = createElement('div', 'vrd-player-header');
         const title = createElement('h3', 'vrd-player-title', displayFilename(item));
+        const controls = createElement('div', 'vrd-player-controls');
+        const modeBtn = createElement('button', 'vrd-player-mode-button', '原始比例');
+        modeBtn.type = 'button';
+        modeBtn.setAttribute('aria-pressed', 'false');
+        modeBtn.setAttribute('aria-label', '切换预览画面模式：当前原始比例');
+        modeBtn.title = '切换为填充画面（居中裁切以铺满预览区域）';
         const closeBtn = createElement('button', 'vrd-icon-button', '×');
         closeBtn.type = 'button';
         closeBtn.setAttribute('aria-label', '关闭播放器');
-        header.append(title, closeBtn);
+        controls.append(modeBtn, closeBtn);
+        header.append(title, controls);
 
         const wrap = createElement('div', 'vrd-player-wrap');
         const video = document.createElement('video');
         video.className = 'vrd-player-video';
-        const fitVideo = () => {
-            if (video.videoWidth && video.videoHeight) {
-                playerDialog.style.setProperty('--vrd-ratio', String(video.videoWidth / video.videoHeight));
-            }
+        video.dataset.fitMode = 'contain';
+        let fitMode = 'contain';
+
+        const applyPlayerLayout = () => {
+            const { width: viewportWidth, height: viewportHeight } = getPlayerViewportSize();
+            const cs = typeof getComputedStyle === 'function' ? getComputedStyle(playerDialog) : null;
+            const borderX = cs
+                ? (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0)
+                : 2;
+            const borderY = cs
+                ? (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0)
+                : 2;
+            const measuredHeaderH = header.getBoundingClientRect?.().height || 0;
+            const headerHeight = measuredHeaderH > 0 ? measuredHeaderH : 57;
+            const layout = computePlayerLayout({
+                viewportWidth,
+                viewportHeight,
+                videoWidth: video.videoWidth || 0,
+                videoHeight: video.videoHeight || 0,
+                headerHeight,
+                borderX,
+                borderY,
+                mode: fitMode
+            });
+            playerDialog.dataset.fitMode = layout.fitMode;
+            video.dataset.fitMode = layout.fitMode;
+            playerDialog.style.width = `${layout.dialogW}px`;
+            playerDialog.style.maxWidth = `${layout.dialogW}px`;
+            playerDialog.style.maxHeight = `${layout.maxDialogH}px`;
+            wrap.style.width = `${layout.videoW}px`;
+            wrap.style.height = `${layout.videoH}px`;
+            video.style.width = `${layout.videoW}px`;
+            video.style.height = `${layout.videoH}px`;
+            video.style.maxHeight = `${layout.videoH}px`;
+            video.style.objectFit = layout.fitMode;
         };
-        video.addEventListener('loadedmetadata', fitVideo);
-        video.addEventListener('resize', fitVideo);
+
+        const toggleFitMode = () => {
+            fitMode = fitMode === 'contain' ? 'cover' : 'contain';
+            const isCover = fitMode === 'cover';
+            modeBtn.textContent = isCover ? '填充画面' : '原始比例';
+            modeBtn.setAttribute('aria-pressed', String(isCover));
+            modeBtn.setAttribute('aria-label', isCover ? '切换预览画面模式：当前填充画面' : '切换预览画面模式：当前原始比例');
+            modeBtn.title = isCover ? '切换为原始比例（完整无裁切贴合）' : '切换为填充画面（居中裁切以铺满预览区域）';
+            applyPlayerLayout();
+            showToast(isCover ? '预览：填充画面（铺满区域，不修改下载文件）' : '预览：原始比例（无裁切贴合）');
+        };
+        modeBtn.addEventListener('click', toggleFitMode);
+
+        const vv = window.visualViewport;
+        video.addEventListener('loadedmetadata', applyPlayerLayout);
+        video.addEventListener('loadeddata', applyPlayerLayout);
+        video.addEventListener('canplay', applyPlayerLayout);
+        video.addEventListener('resize', applyPlayerLayout);
+        window.addEventListener('resize', applyPlayerLayout, { passive: true });
+        window.addEventListener('orientationchange', applyPlayerLayout, { passive: true });
+        vv?.addEventListener('resize', applyPlayerLayout, { passive: true });
+
         video.controls = true;
         video.autoplay = true;
         video.playsInline = true;
@@ -2546,6 +2694,13 @@
         const closePlayer = () => {
             if (ui.closePlayer !== closePlayer) return;
             ui.closePlayer = null;
+            video.removeEventListener('loadedmetadata', applyPlayerLayout);
+            video.removeEventListener('loadeddata', applyPlayerLayout);
+            video.removeEventListener('canplay', applyPlayerLayout);
+            video.removeEventListener('resize', applyPlayerLayout);
+            window.removeEventListener('resize', applyPlayerLayout);
+            window.removeEventListener('orientationchange', applyPlayerLayout);
+            vv?.removeEventListener('resize', applyPlayerLayout);
             hls?.destroy();
             video.pause();
             video.removeAttribute('src');
@@ -2558,8 +2713,13 @@
         playerDialog.addEventListener('close', closePlayer);
 
         ui.shadow.append(playerDialog);
-        if (typeof playerDialog.showModal === 'function') playerDialog.showModal();
-        else playerDialog.setAttribute('open', '');
+        if (typeof playerDialog.showModal === 'function') {
+            playerDialog.showModal();
+        } else {
+            playerDialog.dataset.fallbackModal = 'true';
+            playerDialog.setAttribute('open', '');
+        }
+        applyPlayerLayout();
         showToast('正在播放视频');
     }
 

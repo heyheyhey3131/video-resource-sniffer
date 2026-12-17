@@ -9,7 +9,7 @@
 - **DASH 增强**：`BaseURL` 非目录过滤、`Representation` 带宽/分辨率聚合
 - **下载与播放**：
   - **Via/移动端**：识别到 Via 等浏览器时不自动提交合并的 Blob。手动保存优先系统分享，若下载器仍显示 0 B 可用外部下载。支持情况取决于 WebView 和脚本管理器；
-  - **内置在线播放**：按视频显示宽高比预览，HLS 使用浏览器原生能力或页面已有的 Hls.js；
+  - **内置在线播放**：在 `loadedmetadata`、`window.resize` 与 `visualViewport.resize` 时按真实 `videoWidth/videoHeight` 与可用视口像素直接计算弹窗、容器与 `<video>` 尺寸，避免依赖 `--vrd-ratio`、`dvh` 或 `calc(var())`；支持在播放器顶栏一键切换「原始比例（无裁切贴合）」与「填充画面（`object-fit: cover` 铺满预览区域）」，不修改下载文件，也不自动转码。HLS 使用浏览器原生能力或页面已有的 Hls.js；
   - **外部下载器唤起**：一键调用 1DM、ADM 及 Android 系统播放器 Intent；
   - **多协议命令复制**：支持一键复制 `FFmpeg`、`N_m3u8DL-RE` 下载命令及原始媒体直链。
 - **交互**：可拖拽四档吸附、全屏弹窗、清空和重扫。同一页面可在 2 分钟内重用 VOD 清单（最多 50 条、合计 8 Mi 字符，不跨任务缓存密钥）。直播不进入恢复缓存。
@@ -38,6 +38,15 @@ Via 开启自动更新后无需手动操作；Tampermonkey 默认检查间隔为
 - 悬浮按钮显示数量徽标，点击打开面板
 - `下载视频`（可解密 HLS）/ `保存视频` / `在线播放` / `适配外部播放器` / `外部下载` / `复制 FFmpeg` / `复制 N_m3u8DL` / `解析清单` / `打开` / `复制链接`
 - 无法解析时查看错误信息；不支持 DRM、SAMPLE-AES 或非 identity 密钥格式，不提供绕过保护的功能。
+
+### 预览黑边与播放器路径边界（v1.2.7）
+
+不同播放路径由不同组件渲染，脚本能控制的范围不同：
+
+1. **脚本内置「▶ 在线播放」弹窗（脚本可控）**：v1.2.5/v1.2.6 依赖 CSS 变量 `--vrd-ratio`、`75dvh`/`100dvw` 与 `calc(75dvh * var(--vrd-ratio) + 2px)`，且未覆盖 `<dialog>` 默认 `max-height`。在不支持 `dvw`/`dvh` 或 `calc(var())` 的旧 WebView、长文件名标题或横屏矮视口下，会出现横向黑边、弹窗撑宽溢出或底部控制条裁切。v1.2.7 改为由 JS 在元数据加载和视口变化时直接计算 `dialog`/`wrap`/`video` 像素宽高（缺元数据时使用 16:9 安全初值），并新增顶栏「原始比例 / 填充画面」切换。该切换仅影响脚本内预览，不改动下载文件，不进行自动转码。
+2. **Via 自带视频页 / 独立播放器与外部 Android 播放器（脚本不可控）**：通过「下载」「打开」「外部下载」交由 Via 原生播放器、系统相册或第三方本地播放器（如 MX Player、VLC 等）播放时，油猴脚本无法接管其原生界面与缩放策略。下载保存的 MP4 与源站字节一致，未写入黑列；若外部播放器区域比例与视频原始比例（如 544×428）不一致，请在对应播放器内使用其自带的缩放/铺满手势或比例切换。
+
+> 验证情况：v1.2.7 的自动化测试在桌面 Edge（含移动端视口、DPR 2.75、剥离 `dvh`/`dvw`/CSS 变量/`calc(var())`/`showModal()` 模拟旧 WebView）中通过像素级回归验证；另已在 MuMu 模拟器的 Via 7.6.1（Android 15，WebView UA 为 Chrome/110.0.5481.154）中注入 v1.2.7，直接播放同一份 `544×428` 样本。内置弹窗在「原始比例」与「填充画面」两种模式下，截图像素扫描左右黑列均为 `0px`，弹窗未超出视口。该结果是模拟器实测，不等同于物理真机；外部 Android 播放器仍需在对应播放器内调整缩放。
 
 ### 适配外部播放器（v1.2.6）
 
@@ -79,6 +88,7 @@ Node 24，在仓库根目录运行。离线测试无需安装依赖；基准和�
 ```powershell
 node --check 视频资源嗅探下载.user.js
 node --test tests/sniffer.test.cjs
+node tests/player-regression.cjs
 node tests/bench.cjs
 node tests/edge.cjs --baseline
 node tests/edge.cjs
@@ -98,6 +108,7 @@ node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
 
 ## 版本
 
+- `1.2.7` - 内置播放器改为 JS 按真实 `videoWidth/videoHeight` 与可用视口像素直接计算尺寸，移除 `--vrd-ratio`/`dvh`/`calc(var())` 布局依赖，修复旧 WebView 横向黑边、长标题撑宽与横屏底部裁切；新增「原始比例 / 填充画面」预览切换并补充旧 WebView 像素回归测试。
 - `1.2.6` - 新增可选的「适配外部播放器」，按指定播放区域生成本地 FFmpeg 居中裁切命令，另存 MP4，保留原件。
 - `1.2.5` - 原比例预览、请求凭据隔离、响应和清单去重、有序并发合并、AES 导入复用、严格范围校验与 OPFS 清理。
 - `1.2.4` - 引入清单 charset 解码及显式请求头透传（透传策略已由 1.2.5 替换）。

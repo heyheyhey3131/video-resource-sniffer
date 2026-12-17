@@ -270,3 +270,51 @@ test('Via waits for user; OPFS retained until release, aborted on missing part',
     assert.equal(aborted, 1);
     assert.equal(removed, 2);
 });
+
+test('player layout computes exact pixel sizes without CSS var/dvh dependencies', () => {
+    const a = load();
+    const css = a.createUiStyles();
+    assert.doesNotMatch(css, /--vrd-ratio/);
+    assert.doesNotMatch(css, /\bdv[wh]\b/);
+    assert.doesNotMatch(css, /calc\([^)]*var\(/);
+
+    // Fallback 16:9 before metadata arrives
+    const initial = a.computePlayerLayout({ viewportWidth: 390, viewportHeight: 844, videoWidth: 0, videoHeight: 0, headerHeight: 53 });
+    assert.equal(initial.fitMode, 'contain');
+    assert.ok(Math.abs(initial.ratio - 16 / 9) < 1e-6);
+    assert.ok(initial.dialogW <= 390 && initial.dialogH <= 844);
+
+    // 544x428 across portrait, landscape, short viewport, desktop cap and fractional DPR borders
+    const cases = [
+        [360, 800, 2, 2],
+        [390, 844, 2, 2],
+        [412, 915, 1.4545, 1.4545],
+        [844, 390, 2, 2],
+        [800, 360, 2, 2],
+        [915, 412, 1.4545, 1.4545],
+        [600, 320, 2, 2],
+        [1280, 720, 2, 2],
+        [1920, 1080, 2, 2]
+    ];
+    for (const [vpW, vpH, bX, bY] of cases) {
+        const contain = a.computePlayerLayout({
+            viewportWidth: vpW, viewportHeight: vpH,
+            videoWidth: 544, videoHeight: 428,
+            headerHeight: 53, borderX: bX, borderY: bY, mode: 'contain'
+        });
+        assert.ok(contain.dialogW <= 860, `dialogW ${contain.dialogW} exceeds 860 on ${vpW}x${vpH}`);
+        assert.ok(contain.dialogW <= vpW, `dialogW ${contain.dialogW} exceeds viewport ${vpW}`);
+        assert.ok(contain.dialogH <= vpH, `dialogH ${contain.dialogH} exceeds viewport ${vpH}`);
+        assert.ok(contain.videoW <= contain.videoH * (544 / 428) + 1e-6, `contain pillarbox risk on ${vpW}x${vpH}`);
+        assert.ok(Math.abs(contain.videoW / contain.videoH - 544 / 428) < 0.01, `ratio drift on ${vpW}x${vpH}`);
+
+        const cover = a.computePlayerLayout({
+            viewportWidth: vpW, viewportHeight: vpH,
+            videoWidth: 544, videoHeight: 428,
+            headerHeight: 53, borderX: bX, borderY: bY, mode: 'cover'
+        });
+        assert.equal(cover.fitMode, 'cover');
+        assert.ok(cover.dialogW <= 860 && cover.dialogW <= vpW && cover.dialogH <= vpH);
+        assert.ok(cover.videoW >= contain.videoW && cover.videoH >= contain.videoH);
+    }
+});
