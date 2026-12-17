@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.4
-// @description  从网页、网络请求和流媒体清单中识别视频资源，并通过悬浮按钮提供下载、在线播放、1DM外部下载和 FFmpeg 选项。支持 HLS/DASH/MP4、AES-128 解密、PNG/GIF 伪装剥离、Via 移动端适配。对齐 APK be/w.F 与 M/u.m3u8Content 的 Referer/Origin/Cookie 透传与 charset 精确解码。
+// @version      1.2.5
+// @description  嗅探并下载视频，按原始比例预览。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
 // @homepage     https://github.com/heyheyhey3131/video-resource-sniffer
@@ -39,13 +39,15 @@
     Object.defineProperty(window, INSTANCE_KEY, { value: true });
 
     const resources = new Map();
-    const scannedScripts = new WeakSet();
+    let scannedScripts = new WeakSet();
+    let scanGeneration = 0;
+    const nativeFetch = globalThis.fetch?.bind(globalThis);
     const seenPerformanceUrls = new Set();
     const knownHlsSegmentUrls = new Set();
     const manifestRequests = new Map();
     const hlsDownloadTasks = new Map();
-    const hlsAesKeyCache = new Map();
     const hlsManifestCache = new Map();
+    let cachedChars = 0;
     let ui = null;
     let renderTimer = 0;
     let announceTimer = 0;
@@ -72,6 +74,10 @@
         image: '图片'
     };
 
+    const DOM_SELECTOR = 'video,audio,source,script:not([src]),a[href],[data-src],[data-url],[data-video-url],'
+        + 'meta[property^="og:video"],meta[property="og:audio"],meta[name="twitter:player:stream"],'
+        + 'link[rel="preload"][as="video"],link[rel="preload"][as="audio"]';
+
     installMessageBridge();
     installNetworkHooks();
     installPerformanceObserver();
@@ -81,9 +87,9 @@
     if (IS_TOP_FRAME) {
         whenDocumentReady(createUi);
         registerMenuCommands();
-        window.addEventListener('pagehide', () => {
-            for (const item of resources.values()) releasePreparedDownload(item);
-        }, { once: true });
+        window.addEventListener('pagehide', (event) => {
+            if (!event.persisted) clearAllResources();
+        });
     }
 
     function currentPageInfo() {
@@ -99,10 +105,15 @@
         window.addEventListener('message', (event) => {
             const data = event.data;
             if (!data || data.key !== MESSAGE_KEY || data.type !== 'resource') return;
-            if (!data.resource || typeof data.resource.url !== 'string') return;
+            if (!data.resource || typeof data.resource.url !== 'string' || !event.isTrusted) return;
+            try {
+                if (!event.source || event.source === window || event.source.top !== window ||
+                    event.origin === 'null' || new URL(data.resource.pageUrl).origin !== event.origin) return;
+            } catch (_) { return; }
 
             upsertResource({
                 ...data.resource,
+                referrer: event.origin + '/',
                 source: data.resource.source || 'iframe',
                 fromFrame: true
             });
@@ -121,39 +132,36 @@
             codecs: item.codecs,
             filename: item.filename,
             source: item.source,
-            pageUrl: item.pageUrl,
+            pageUrl: location.origin + '/',
             pageTitle: item.pageTitle,
-            referrer: item.referrer,
             parentUrl: item.parentUrl,
             segmentCount: item.segmentCount,
             representationCount: item.representationCount,
             encrypted: item.encrypted,
             drm: item.drm,
             live: item.live,
-            hlsAesKeyUri: item.hlsAesKeyUri,
-            hlsAesIv: item.hlsAesIv,
             hlsAesMethod: item.hlsAesMethod,
             hlsMediaSequence: item.hlsMediaSequence
         };
 
         try {
-            window.top.postMessage({ key: MESSAGE_KEY, type: 'resource', resource: safeItem }, '*');
+            const ancestors = location.ancestorOrigins;
+            const topOrigin = ancestors?.[ancestors.length - 1];
+            if (topOrigin === 'null') return;
+            window.top.postMessage({ key: MESSAGE_KEY, type: 'resource', resource: safeItem }, topOrigin || '*');
         } catch (error) {
             console.debug('[视频嗅探] 无法向顶层页面发送资源', error);
         }
     }
 
     function normalizeUrl(value, baseUrl = location.href) {
-        if (typeof value !== 'string') return '';
+        if (typeof value !== 'string' || value.length > 8192) return '';
 
         let text = value.trim();
-        if (!text || text.length > 8192) return '';
+        if (!text) return '';
 
-        text = text
-            .replace(/&amp;/gi, '&')
-            .replace(/\\u002f/gi, '/')
-            .replace(/\\u003a/gi, ':')
-            .replace(/\\\//g, '/');
+        if (text.includes('&')) text = text.replace(/&amp;/gi, '&');
+        if (text.includes('\\')) text = unescapeUrlText(text);
 
         if (/^https?%3a%2f%2f/i.test(text)) {
             try {
@@ -164,13 +172,18 @@
         }
 
         try {
-            const url = new URL(text, baseUrl);
-            if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
-            url.hash = '';
+            const url = /^https?:\/\//i.test(text) ? new URL(text) : new URL(text, baseUrl);
+            if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return '';
+            if (text.includes('#')) url.hash = '';
             return url.href;
         } catch (_) {
             return '';
         }
+    }
+
+    function unescapeUrlText(text) {
+        return text.replace(/\\(?:u002f|\/)/gi, '/').replace(/\\u003a/gi, ':')
+            .replace(/\\u0026/gi, '&').replace(/\\u003d/gi, '=');
     }
 
     function extensionFromUrl(url) {
@@ -189,14 +202,12 @@
         return '';
     }
 
-    function classifyResource(url, mime = '', kindHint = '') {
+    function classifyResource(url, mime = '', kindHint = '', extension = extensionFromUrl(url)) {
         const safeHint = ['video', 'audio', 'hls', 'dash'].includes(kindHint) ? kindHint : '';
         const lowerMime = String(mime).split(';', 1)[0].trim().toLowerCase();
-        const extension = extensionFromUrl(url);
-        const lowerUrl = url.toLowerCase();
 
-        if (extension === 'm3u8' || /\.m3u8(?:$|[?#])/i.test(lowerUrl) || /mpegurl/i.test(lowerMime)) return 'hls';
-        if (extension === 'mpd' || /\.mpd(?:$|[?#])/i.test(lowerUrl) || lowerMime === 'application/dash+xml') return 'dash';
+        if (extension === 'm3u8' || /\.m3u8(?:$|[?#])/i.test(url) || /mpegurl/i.test(lowerMime)) return 'hls';
+        if (extension === 'mpd' || /\.mpd(?:$|[?#])/i.test(url) || lowerMime === 'application/dash+xml') return 'dash';
         // 图片伪装：如 preview_720p.mp4.jpg，扩展名为 jpg 但 URL 含 .mp4，需优先判为图片
         if (IMAGE_EXTENSIONS.has(extension)) return 'image';
         if (lowerMime.startsWith('image/')) return 'image';
@@ -219,30 +230,40 @@
         }
     }
 
-    function isMediaSegment(url, kind) {
-        if (kind === 'hls' || kind === 'dash') return false;
-        return knownHlsSegmentUrls.has(url) || SEGMENT_EXTENSIONS.has(extensionFromUrl(url));
+    function removeResource(item) {
+        if (resources.get(item.url) !== item) return;
+        manifestRequests.get(item.url)?.controller.abort();
+        manifestRequests.delete(item.url);
+        hlsDownloadTasks.get(item.url)?.abort();
+        hlsDownloadTasks.delete(item.url);
+        releasePreparedDownload(item);
+        resources.delete(item.url);
+        const parent = resources.get(item.parentUrl);
+        if (parent) parent.childrenRemoved = true;
     }
 
     function rememberHlsSegment(value, baseUrl) {
         const url = normalizeUrl(value, baseUrl);
         if (!url) return;
+        if (knownHlsSegmentUrls.has(url)) return;
         if (knownHlsSegmentUrls.size >= 10000) knownHlsSegmentUrls.delete(knownHlsSegmentUrls.values().next().value);
         knownHlsSegmentUrls.add(url);
-        if (resources.has(url)) resources.delete(url);
+        if (resources.has(url)) removeResource(resources.get(url));
     }
 
     function upsertResource(raw) {
-        const page = currentPageInfo();
-        const pageUrl = normalizeUrl(raw.pageUrl || page.pageUrl, page.pageUrl) || page.pageUrl;
-        const url = normalizeUrl(raw.url, raw.baseUrl || pageUrl);
-        if (!url || isDrmEndpoint(url)) return null;
-
-        const kind = classifyResource(url, raw.mime, raw.kind);
-        if (!kind || isMediaSegment(url, kind)) return null;
-
+        const url = normalizeUrl(raw.url, raw.baseUrl || raw.pageUrl || location.href);
+        if (!url || knownHlsSegmentUrls.has(url)) return null;
+        const extension = extensionFromUrl(url);
+        const kind = classifyResource(url, raw.mime, raw.kind, extension);
+        if (!kind || (SEGMENT_EXTENSIONS.has(extension) && kind !== 'hls' && kind !== 'dash')) return null;
         const key = url;
         const existing = resources.get(key);
+        if (existing && !raw.fromFrame && raw.source?.startsWith('DOM/') &&
+            existing.sources.has(raw.source) && kind === existing.kind && !raw.mime &&
+            !(raw.duration > existing.duration)) return existing;
+        const pageUrl = raw.pageUrl ? normalizeUrl(raw.pageUrl) || location.href : location.href;
+        if (!existing && isDrmEndpoint(url)) return null;
         const now = Date.now();
         const source = cleanShortText(raw.source || '网页', 40);
         const next = existing || {
@@ -259,7 +280,7 @@
             source,
             sources: new Set(),
             pageUrl,
-            pageTitle: cleanShortText(raw.pageTitle || page.pageTitle, 160),
+            pageTitle: cleanShortText(raw.pageTitle || document.title || location.hostname, 160),
             referrer: normalizeUrl(raw.referrer || pageUrl, pageUrl) || pageUrl,
             parentUrl: '',
             segmentCount: 0,
@@ -269,7 +290,6 @@
             live: false,
             manifestText: '',
             hlsAesKeyUri: '',
-            hlsAesIv: '',
             hlsAesMethod: '',
             hlsMediaSequence: 0,
             probeState: '',
@@ -315,14 +335,6 @@
             next.live = true;
             changed = true;
         }
-        if (raw.hlsAesKeyUri && !next.hlsAesKeyUri) {
-            next.hlsAesKeyUri = normalizeUrl(raw.hlsAesKeyUri, pageUrl) || raw.hlsAesKeyUri;
-            changed = true;
-        }
-        if (raw.hlsAesIv && !next.hlsAesIv) {
-            next.hlsAesIv = raw.hlsAesIv;
-            changed = true;
-        }
         if (raw.hlsAesMethod && !next.hlsAesMethod) {
             next.hlsAesMethod = raw.hlsAesMethod;
             changed = true;
@@ -331,28 +343,8 @@
             next.hlsMediaSequence = Number(raw.hlsMediaSequence);
             changed = true;
         }
-        if (raw.manifestText && raw.manifestText.length <= MAX_MANIFEST_BYTES && raw.manifestText !== next.manifestText) {
-            next.manifestText = raw.manifestText;
-            changed = true;
-        }
 
-        // 命中本地清单缓存：用于“清空后重扫”秒级恢复可播放状态，无需等待网络重拉
-        if (next.kind === 'hls' && !next.manifestText && hlsManifestCache.has(next.url)) {
-            const cached = hlsManifestCache.get(next.url);
-            next.manifestText = cached.text;
-            next.segmentCount = Math.max(next.segmentCount || 0, cached.segmentCount || 0);
-            next.duration = Math.max(next.duration || 0, cached.duration || 0);
-            next.encrypted = next.encrypted || cached.encrypted;
-            next.drm = next.drm || cached.drm;
-            next.live = cached.live;
-            next.hlsAesKeyUri = next.hlsAesKeyUri || cached.hlsAesKeyUri;
-            next.hlsAesIv = next.hlsAesIv || cached.hlsAesIv;
-            next.hlsAesMethod = next.hlsAesMethod || cached.hlsAesMethod;
-            next.hlsMediaSequence = next.hlsMediaSequence || cached.hlsMediaSequence;
-            changed = true;
-        }
-
-        if (source && !next.sources.has(source)) {
+        if (source && next.sources.size < 32 && !next.sources.has(source)) {
             next.sources.add(source);
             next.source = [...next.sources].join('、');
             changed = true;
@@ -361,16 +353,25 @@
         next.updatedAt = now;
 
         if (!existing && resources.size >= MAX_RESOURCES) {
-            const oldest = [...resources.values()].sort((a, b) => a.discoveredAt - b.discoveredAt)[0];
-            if (oldest) resources.delete(oldest.url);
+            let oldest;
+            for (const entry of resources.values()) {
+                if (entry.downloadState || entry.readyDownloadUrl || manifestRequests.has(entry.url)) continue;
+                if (!oldest) oldest = entry;
+                if (entry.kind === 'image') { oldest = entry; break; }
+            }
+            if (!oldest || (kind === 'image' && oldest.kind !== 'image')) return null;
+            removeResource(oldest);
         }
         resources.set(key, next);
 
         if (!IS_TOP_FRAME && changed) postResourceToTop(next);
         if (IS_TOP_FRAME && changed) scheduleRender(!existing);
 
-        if (raw.manifestText) {
-            parseManifestText(next, raw.manifestText);
+        if (!existing && kind === 'hls') {
+            const cached = hlsManifestCache.get(url);
+            if (cached && now < cached.expires && cached.page === location.href) {
+                parseHlsManifest(next, cached.text, cached.baseUrl, cached.expires);
+            } else if (cached) evictManifest(url);
         }
 
         return next;
@@ -406,47 +407,15 @@
         return `vrd-${(hash >>> 0).toString(36)}`;
     }
 
-    function inspectResponse(details) {
-        const page = currentPageInfo();
-        const url = normalizeUrl(details.url, details.baseUrl || page.pageUrl);
-        if (!url) return;
-
-        const kind = classifyResource(url, details.mime, details.kind);
-        let item = null;
+    function inspectBody(details, item, body) {
+        if (!body || (item && resources.get(item.url) !== item)) return;
+        const kind = body.trimStart().startsWith('#EXTM3U') ? 'hls'
+            : /<MPD[\s>]/i.test(body.slice(0, 4096)) ? 'dash' : '';
         if (kind) {
-            item = upsertResource({
-                ...details,
-                url,
-                kind,
-                pageUrl: details.pageUrl || page.pageUrl,
-                pageTitle: details.pageTitle || page.pageTitle,
-                referrer: details.referrer || page.pageUrl,
-                filename: details.filename || filenameFromContentDisposition(details.contentDisposition)
-            });
-        }
-
-        if (typeof details.body !== 'string' || !details.body) return;
-        const body = details.body.slice(0, MAX_MANIFEST_BYTES);
-
-        if (kind === 'hls' || body.trimStart().startsWith('#EXTM3U')) {
-            item = item || upsertResource({ ...details, url, kind: 'hls' });
-            if (item) parseHlsManifest(item, body);
-            return;
-        }
-
-        if (kind === 'dash' || /<MPD[\s>]/i.test(body.slice(0, 4096))) {
-            item = item || upsertResource({ ...details, url, kind: 'dash' });
-            if (item) parseDashManifest(item, body);
-            return;
-        }
-
-        if (shouldScanTextBody(details.mime, url)) {
-            extractMediaUrls(body.slice(0, MAX_SCAN_BYTES), url, {
-                source: `${details.source || '网络响应'}内链接`,
-                pageUrl: details.pageUrl || page.pageUrl,
-                pageTitle: details.pageTitle || page.pageTitle,
-                referrer: details.referrer || page.pageUrl
-            });
+            parseManifestText(item || upsertResource({ ...details, kind }), body);
+        } else if (shouldScanTextBody(details.mime, details.url)) {
+            extractMediaUrls(body, item?.url || normalizeUrl(details.url) || location.href,
+                { source: `${details.source}内链接`, referrer: details.referrer });
         }
     }
 
@@ -458,30 +427,22 @@
     function extractMediaUrls(text, baseUrl, meta = {}) {
         if (typeof text !== 'string' || !text) return;
 
-        const normalized = text
-            .slice(0, MAX_SCAN_BYTES)
-            .replace(/&amp;/gi, '&')
-            .replace(/\\u002f/gi, '/')
-            .replace(/\\u003a/gi, ':')
-            .replace(/\\\//g, '/');
+        text = text.slice(0, MAX_SCAN_BYTES);
+        if (!/\.(?:m3u8|mpd|mp4|webm|mov|m4v|mkv|avi|flv|ogv|3gp|3g2|mpeg|mpg|vob|wmv|asf|m2ts|mts|mxf|m4a|mp3|aac|flac|wav|ogg|oga|opus|weba|jpg|jpeg|png|gif|webp|bmp|svg|avif)|%2e/i.test(text)) return;
+        const normalized = text.includes('\\') ? unescapeUrlText(text) : text;
         const found = new Set();
 
         collectMatches(normalized, /https?:\/\/[^\s"'<>\\\[\]{}]+/gi, found, (match) => match[0]);
         collectMatches(normalized, /(?:"|')((?:\/\/|\/|\.\.\/|\.\/)[^"'\s]{1,2048}\.(?:m3u8|mpd|mp4|webm|mov|m4v|mkv|avi|flv|ogv|m4a|mp3|aac)(?:\?[^"']*)?)(?:"|')/gi, found, (match) => match[1]);
-        collectMatches(normalized, /https?%3a%2f%2f[^\s"'<>]+/gi, found, (match) => {
-            try {
-                return decodeURIComponent(match[0]);
-            } catch (_) {
-                return '';
-            }
-        });
+        if (normalized.includes('%')) {
+            collectMatches(normalized, /https?%3a%2f%2f[^\s"'<>]+/gi, found, match => match[0]);
+        }
 
         let count = 0;
         for (const candidate of found) {
             if (count >= 100) break;
-            const url = normalizeUrl(candidate.replace(/[),;]+$/, ''), baseUrl);
-            if (!url) continue;
-            const item = upsertResource({ ...meta, url, baseUrl });
+            if (candidate.length > 8192) continue;
+            const item = upsertResource({ ...meta, url: candidate.replace(/[),;]+$/, ''), baseUrl });
             if (item) count += 1;
         }
     }
@@ -490,7 +451,7 @@
         let match;
         while (target.size < 500 && (match = pattern.exec(text))) {
             const value = mapper(match);
-            if (value) target.add(value);
+            if (value && value.length <= 8192) target.add(value);
         }
     }
 
@@ -514,10 +475,11 @@
                     : input && typeof input.referrer === 'string' ? input.referrer : location.href;
                 const result = Reflect.apply(originalFetch, this, arguments);
 
-                return Promise.resolve(result).then((response) => {
-                    inspectFetchResponse(response, requestedUrl, requestReferrer);
-                    return response;
-                });
+                const generation = scanGeneration;
+                result.then((response) => {
+                    if (generation === scanGeneration) inspectFetchResponse(response, requestedUrl, requestReferrer);
+                }, () => {});
+                return result;
             }
 
             Object.defineProperty(wrappedFetch, INSTANCE_KEY, { value: true });
@@ -535,69 +497,57 @@
 
     function inspectFetchResponse(response, requestedUrl, requestReferrer) {
         try {
-            if (!response) return;
+            if (!response || response.status >= 400) return;
             const url = response.url || requestedUrl;
             const mime = response.headers && response.headers.get ? response.headers.get('content-type') || '' : '';
             const length = response.headers && response.headers.get ? Number(response.headers.get('content-length')) || 0 : 0;
             const contentDisposition = response.headers && response.headers.get ? response.headers.get('content-disposition') || '' : '';
-            const kind = classifyResource(normalizeUrl(url, location.href), mime);
-
-            inspectResponse({
-                url,
-                mime,
-                size: length,
-                contentDisposition,
-                source: 'Fetch',
-                referrer: normalizeUrl(requestReferrer, location.href) || location.href,
-                ...currentPageInfo()
-            });
-
-            const shouldRead = kind === 'hls' || kind === 'dash' || shouldScanTextBody(mime, url);
-            const sizeLimit = kind === 'hls' || kind === 'dash' ? MAX_MANIFEST_BYTES : MAX_SCAN_BYTES;
-            if (!shouldRead || (length && length > sizeLimit)) return;
-
-            readResponseTextLimited(response, sizeLimit).then((body) => {
-                if (!body) return;
-                inspectResponse({
-                    url,
-                    mime,
-                    size: length,
-                    contentDisposition,
-                    body,
-                    source: 'Fetch',
-                    referrer: normalizeUrl(requestReferrer, location.href) || location.href,
-                    ...currentPageInfo()
-                });
+            if (knownHlsSegmentUrls.has(url)) return;
+            const details = { url, mime, size: length, source: 'Fetch', referrer: requestReferrer,
+                filename: filenameFromContentDisposition(contentDisposition) };
+            const item = upsertResource(details);
+            const manifest = item?.kind === 'hls' || item?.kind === 'dash';
+            const limit = manifest ? MAX_MANIFEST_BYTES : MAX_SCAN_BYTES;
+            if (length > limit || (!manifest && !shouldScanTextBody(mime, url))) return;
+            const generation = scanGeneration;
+            readResponseTextLimited(response.clone(), limit).then((body) => {
+                if (generation === scanGeneration) inspectBody(details, item, body);
             }).catch(() => {});
         } catch (_) {
             // Opaque and cross-realm Response objects may deny access to fields.
         }
     }
 
-    async function readResponseTextLimited(response, limit) {
-        const clone = response.clone();
+    function textDecoder(mime) {
+        const charset = /;\s*charset\s*=\s*["']?([^;"'\s]+)/i.exec(mime)?.[1];
+        try { return new TextDecoder(charset || 'utf-8'); } catch (_) { return new TextDecoder(); }
+    }
+
+    async function readResponseTextLimited(clone, limit) {
+        const decoder = textDecoder(clone.headers.get('content-type'));
         if (!clone.body || typeof clone.body.getReader !== 'function') {
-            const text = await clone.text();
-            return text.length <= limit ? text : text.slice(0, limit);
+            const data = await clone.arrayBuffer();
+            if (data.byteLength > limit) throw new Error('响应过大');
+            return decoder.decode(data);
         }
 
         const reader = clone.body.getReader();
-        const decoder = new TextDecoder();
         let total = 0;
         let output = '';
 
-        while (total < limit) {
+        while (true) {
             const { done, value } = await reader.read();
             if (done) break;
             total += value.byteLength;
-            output += decoder.decode(value, { stream: true });
-            if (total >= limit) {
-                await reader.cancel().catch(() => {});
-                break;
+            if (total > limit) {
+                // Cancellation of one tee branch may wait for the page's reader.
+                reader.cancel().catch(() => {});
+                throw new Error('响应过大');
             }
+            output += decoder.decode(value, { stream: true });
         }
         output += decoder.decode();
-        return output.slice(0, limit);
+        return output;
     }
 
     function installXhrHook(pageWindow) {
@@ -610,11 +560,12 @@
             const urlKey = Symbol('videoSnifferUrl');
             const listeningKey = Symbol('videoSnifferListening');
             const listenerKey = Symbol('videoSnifferReadyStateListener');
+            const generationKey = Symbol('videoSnifferGeneration');
 
             Xhr.prototype.open = function wrappedOpen(method, url) {
                 try {
                     if (this[listenerKey]) {
-                        if (this.readyState === 4) inspectXhr(this, this[urlKey]);
+                        if (this.readyState === 4 && this[generationKey] === scanGeneration) inspectXhr(this, this[urlKey]);
                         this.removeEventListener('readystatechange', this[listenerKey], true);
                         this[listenerKey] = null;
                         this[listeningKey] = false;
@@ -629,12 +580,13 @@
             Xhr.prototype.send = function wrappedSend() {
                 if (!this[listeningKey]) {
                     this[listeningKey] = true;
+                    this[generationKey] = scanGeneration;
                     const inspectAtDone = () => {
                         if (this.readyState !== 4) return;
                         this.removeEventListener('readystatechange', inspectAtDone, true);
                         this[listenerKey] = null;
                         this[listeningKey] = false;
-                        inspectXhr(this, this[urlKey]);
+                        if (this[generationKey] === scanGeneration) inspectXhr(this, this[urlKey]);
                     };
                     this[listenerKey] = inspectAtDone;
                     this.addEventListener('readystatechange', inspectAtDone, true);
@@ -657,78 +609,101 @@
 
     function inspectXhr(xhr, requestedUrl) {
         try {
+            if (!xhr.status || xhr.status >= 400) return;
             const url = xhr.responseURL || requestedUrl;
+            if (knownHlsSegmentUrls.has(url)) return;
             const mime = xhr.getResponseHeader('content-type') || '';
             const size = Number(xhr.getResponseHeader('content-length')) || 0;
             const contentDisposition = xhr.getResponseHeader('content-disposition') || '';
-            const kind = classifyResource(normalizeUrl(url, location.href), mime);
+            const details = { url, mime, size, source: 'XHR', referrer: location.href,
+                filename: filenameFromContentDisposition(contentDisposition) };
+            const item = upsertResource(details);
+            const manifest = item?.kind === 'hls' || item?.kind === 'dash';
+            const limit = manifest ? MAX_MANIFEST_BYTES : MAX_SCAN_BYTES;
             let body = '';
 
-            if (kind === 'hls' || kind === 'dash' || shouldScanTextBody(mime, url)) {
+            if (size <= limit && (manifest || shouldScanTextBody(mime, url))) {
                 if (xhr.responseType === '' || xhr.responseType === 'text') {
-                    body = typeof xhr.responseText === 'string' ? xhr.responseText.slice(0, kind ? MAX_MANIFEST_BYTES : MAX_SCAN_BYTES) : '';
-                } else if (xhr.responseType === 'arraybuffer' && xhr.response instanceof ArrayBuffer && xhr.response.byteLength <= MAX_MANIFEST_BYTES) {
-                    body = new TextDecoder().decode(xhr.response);
+                    body = xhr.responseText;
+                } else if (xhr.responseType === 'arraybuffer' && xhr.response?.byteLength <= limit) {
+                    body = textDecoder(mime).decode(xhr.response);
                 }
             }
 
-            inspectResponse({
-                url,
-                mime,
-                size,
-                contentDisposition,
-                body,
-                source: 'XHR',
-                referrer: location.href,
-                ...currentPageInfo()
-            });
+            if (body && body.length <= limit) inspectBody(details, item, body);
         } catch (error) {
             console.debug('[视频嗅探] XHR 响应检查失败', error);
         }
     }
 
+    function inspectEntry(entry) {
+        const url = entry.name;
+        if (!url || url.length > 8192 || seenPerformanceUrls.has(url) || knownHlsSegmentUrls.has(url)) return;
+        if (seenPerformanceUrls.size >= 4096) seenPerformanceUrls.delete(seenPerformanceUrls.values().next().value);
+        seenPerformanceUrls.add(url);
+        const kind = ['video', 'audio'].includes(entry.initiatorType) ? entry.initiatorType : '';
+        if (!kind && !/\.[a-z0-9]{2,6}(?:[?#&%]|$)|%2e/i.test(url)) return;
+        upsertResource({ url, kind, size: entry.encodedBodySize || entry.transferSize,
+            source: `Performance/${entry.initiatorType || 'resource'}` });
+    }
+
+    function scanPerformance() {
+        performance.getEntriesByType?.('resource').forEach(inspectEntry);
+    }
+
     function installPerformanceObserver() {
-        const inspectEntry = (entry) => {
-            if (!entry || typeof entry.name !== 'string' || seenPerformanceUrls.has(entry.name)) return;
-            seenPerformanceUrls.add(entry.name);
-
-            const url = normalizeUrl(entry.name, location.href);
-            const kindHint = entry.initiatorType === 'video' ? 'video' : entry.initiatorType === 'audio' ? 'audio' : '';
-            const kind = url ? classifyResource(url, '', kindHint) : '';
-            if (!kind) return;
-
-            upsertResource({
-                url,
-                kind,
-                size: Number(entry.encodedBodySize || entry.transferSize) || 0,
-                source: `Performance/${entry.initiatorType || 'resource'}`,
-                referrer: location.href,
-                ...currentPageInfo()
-            });
-        };
-
         try {
-            performance.getEntriesByType('resource').forEach(inspectEntry);
-            const observer = new PerformanceObserver((list) => list.getEntries().forEach(inspectEntry));
-            try {
-                observer.observe({ type: 'resource', buffered: true });
-            } catch (_) {
+            const observer = new PerformanceObserver(list => list.getEntries().forEach(inspectEntry));
+            try { observer.observe({ type: 'resource', buffered: true }); }
+            catch (_) {
                 observer.observe({ entryTypes: ['resource'] });
+                scanPerformance();
             }
-        } catch (error) {
-            console.debug('[视频嗅探] PerformanceObserver 不可用', error);
+        } catch (_) {
+            scanPerformance();
+            window.setInterval(() => { if (!document.hidden) scanPerformance(); }, 4000);
         }
+    }
+
+    function scanElement(element) {
+        if (element instanceof HTMLMediaElement) scanMediaElement(element);
+        else if (element instanceof HTMLScriptElement) scanInlineScript(element);
+        else if (element.tagName === 'SOURCE') {
+            const parent = element.closest('video,audio');
+            registerDomUrl(element.src || element.getAttribute('src'), element.type, 'DOM/source',
+                parent ? parent.tagName.toLowerCase() : '', parent?.duration);
+        } else scanLinkLikeElement(element);
+    }
+
+    function scanDocument() {
+        document.querySelectorAll(DOM_SELECTOR).forEach(scanElement);
     }
 
     function installDomObserver() {
         const start = () => {
             scanDocument();
             const observer = new MutationObserver((mutations) => {
+                const roots = new Set();
+                const targets = new Set();
                 for (const mutation of mutations) {
-                    if (mutation.type === 'attributes') scanElement(mutation.target);
-                    for (const node of mutation.addedNodes) {
-                        if (node.nodeType === Node.ELEMENT_NODE) scanElement(node);
+                    if (mutation.type === 'attributes') targets.add(mutation.target);
+                    if (mutation.target instanceof HTMLScriptElement) {
+                        scannedScripts.delete(mutation.target);
+                        targets.add(mutation.target);
                     }
+                    for (const node of mutation.addedNodes) {
+                        if (node.nodeType === Node.ELEMENT_NODE) roots.add(node);
+                    }
+                }
+                for (const root of roots) {
+                    let parent = root.parentElement;
+                    while (parent && !roots.has(parent)) parent = parent.parentElement;
+                    if (parent) continue;
+                    targets.add(root);
+                    if (root.childElementCount) root.querySelectorAll(DOM_SELECTOR).forEach(node => targets.add(node));
+                }
+                for (const target of targets) {
+                    if (target.matches(DOM_SELECTOR)) scanElement(target);
                 }
             });
             observer.observe(document.documentElement, {
@@ -738,29 +713,6 @@
                 attributeFilter: ['src', 'href', 'content', 'data-src', 'data-url', 'data-video-url']
             });
 
-            window.setInterval(() => {
-                scanMediaElements(document);
-                performance.getEntriesByType('resource').forEach((entry) => {
-                    if (!seenPerformanceUrls.has(entry.name)) {
-                        const url = normalizeUrl(entry.name, location.href);
-                        const kindHint = entry.initiatorType === 'video' ? 'video' : entry.initiatorType === 'audio' ? 'audio' : '';
-                        const kind = url ? classifyResource(url, '', kindHint) : '';
-                        if (kind) {
-                            seenPerformanceUrls.add(entry.name);
-                            const item = upsertResource({
-                                url,
-                                kind,
-                                size: Number(entry.encodedBodySize || entry.transferSize) || 0,
-                                source: `Performance/${entry.initiatorType || 'resource'}`,
-                                ...currentPageInfo()
-                            });
-                            if (item && (item.kind === 'hls' || item.kind === 'dash') && !item.manifestText && !manifestRequests.has(item.url)) {
-                                requestManifest(item, false);
-                            }
-                        }
-                    }
-                });
-            }, 4000);
         };
 
         if (document.documentElement) {
@@ -783,66 +735,20 @@
         }
     }
 
-    function scanDocument() {
-        scanMediaElements(document);
-        scanMetadata(document);
-        scanInlineScripts(document);
-        scanLinkLikeElements(document);
-    }
-
-    function scanElement(element) {
-        if (!(element instanceof Element)) return;
-        if (element.matches('video, audio, source')) scanMediaElement(element.closest('video, audio') || element);
-        if (element.matches('meta, link, a, [data-src], [data-url], [data-video-url]')) scanLinkLikeElement(element);
-        if (element.matches('script:not([src])')) scanInlineScript(element);
-
-        scanMediaElements(element);
-        scanMetadata(element);
-        scanInlineScripts(element);
-        scanLinkLikeElements(element);
-    }
-
-    function scanMediaElements(root) {
-        if (root instanceof HTMLMediaElement) scanMediaElement(root);
-        root.querySelectorAll?.('video, audio').forEach(scanMediaElement);
-        root.querySelectorAll?.('source').forEach((source) => {
-            if (!source.closest('video, audio')) registerDomUrl(source.src || source.getAttribute('src'), source.type, 'DOM/source');
-        });
-    }
-
     function scanMediaElement(media) {
         if (!(media instanceof HTMLMediaElement)) return;
         const kindHint = media instanceof HTMLAudioElement ? 'audio' : 'video';
-        const urls = [media.currentSrc, media.src, media.getAttribute('src')];
+        const urls = new Set([media.currentSrc, media.src || media.getAttribute('src')]);
 
         for (const value of urls) {
             if (typeof value === 'string' && value.startsWith('blob:')) {
+                if (!blobMediaSeen && IS_TOP_FRAME) scheduleRender(false);
                 blobMediaSeen = true;
-                if (IS_TOP_FRAME) scheduleRender(false);
                 continue;
             }
             registerDomUrl(value, '', `DOM/${media.tagName.toLowerCase()}`, kindHint, media.duration);
         }
 
-        media.querySelectorAll('source').forEach((source) => {
-            registerDomUrl(source.src || source.getAttribute('src'), source.type, 'DOM/source', kindHint, media.duration);
-        });
-    }
-
-    function scanMetadata(root) {
-        root.querySelectorAll?.([
-            'meta[property="og:video"]',
-            'meta[property="og:video:url"]',
-            'meta[property="og:video:secure_url"]',
-            'meta[property="og:audio"]',
-            'meta[name="twitter:player:stream"]',
-            'link[rel="preload"][as="video"]',
-            'link[rel="preload"][as="audio"]'
-        ].join(',')).forEach(scanLinkLikeElement);
-    }
-
-    function scanLinkLikeElements(root) {
-        root.querySelectorAll?.('a[href], [data-src], [data-url], [data-video-url]').forEach(scanLinkLikeElement);
     }
 
     function scanLinkLikeElement(element) {
@@ -857,28 +763,22 @@
     }
 
     function registerDomUrl(value, mime, source, kindHint = '', duration = 0) {
-        const url = normalizeUrl(value, location.href);
-        if (!url) return;
+        if (!value) return;
         upsertResource({
-            url,
+            url: value,
+            baseUrl: document.baseURI,
             mime,
-            kind: classifyResource(url, mime, kindHint),
+            kind: kindHint,
             duration: Number.isFinite(duration) ? duration : 0,
-            source,
-            referrer: location.href,
-            ...currentPageInfo()
+            source
         });
-    }
-
-    function scanInlineScripts(root) {
-        root.querySelectorAll?.('script:not([src])').forEach(scanInlineScript);
     }
 
     function scanInlineScript(script) {
         if (!(script instanceof HTMLScriptElement) || scannedScripts.has(script)) return;
         scannedScripts.add(script);
         const text = script.textContent || '';
-        if (!text || text.length > MAX_SCAN_BYTES || !/(?:m3u8|\.mpd|\.mp4|\.webm|video\/|contentUrl)/i.test(text)) return;
+        if (!text || text.length > MAX_SCAN_BYTES) return;
         extractMediaUrls(text, location.href, {
             source: script.type === 'application/ld+json' ? 'JSON-LD' : '内联配置',
             referrer: location.href,
@@ -886,32 +786,39 @@
         });
     }
 
-    function parseManifestText(item, text) {
-        if (!item || typeof text !== 'string') return;
-        if (item.kind === 'hls' || text.trimStart().startsWith('#EXTM3U')) {
-            parseHlsManifest(item, text);
-        } else if (item.kind === 'dash' || /<MPD[\s>]/i.test(text.slice(0, 4096))) {
-            parseDashManifest(item, text);
+    function parseManifestText(item, text, baseUrl = item?.url) {
+        if (!item || typeof text !== 'string' || text.length > MAX_MANIFEST_BYTES) return;
+        if (text.trimStart().startsWith('#EXTM3U')) {
+            parseHlsManifest(item, text, baseUrl);
+        } else if (/<MPD[\s>]/i.test(text.slice(0, 4096))) {
+            parseDashManifest(item, text, baseUrl);
         }
     }
 
-    function parseHlsManifest(item, text) {
-        if (!text.trimStart().startsWith('#EXTM3U')) return;
+    function evictManifest(url) {
+        cachedChars -= hlsManifestCache.get(url)?.text.length || 0;
+        hlsManifestCache.delete(url);
+    }
+
+    function parseHlsManifest(item, text, baseUrl = item.url, expires = Date.now() + 120000) {
+        if (item.manifestText === text && item.manifestBase === baseUrl && !item.childrenRemoved) return;
+        if (text.length > MAX_MANIFEST_BYTES || !text.trimStart().startsWith('#EXTM3U')) return;
         item.kind = 'hls';
         item.mime = item.mime || 'application/vnd.apple.mpegurl';
-        item.manifestText = text.slice(0, MAX_MANIFEST_BYTES);
+        item.manifestText = text;
+        item.manifestBase = baseUrl;
+        item.childrenRemoved = false;
 
         const lines = text.split(/\r?\n/).map((line) => line.trim());
         let segmentCount = 0;
         let duration = 0;
         let encrypted = false;
-        let drm = false;
+        let drm = /^#EXT-X-SESSION-KEY:(?!METHOD=NONE).*(?:SAMPLE-AES|KEYFORMAT="(?!identity"))/im.test(text);
         let hasEndList = false;
         let isVod = false;
         let expectingSegmentUri = false;
         let mediaSequence = 0;
         let currentKeyUri = '';
-        let currentKeyIv = '';
         let currentKeyMethod = '';
 
         for (let index = 0; index < lines.length; index += 1) {
@@ -924,8 +831,9 @@
                 if (child) {
                     upsertResource({
                         url: child,
-                        baseUrl: item.url,
+                        baseUrl,
                         kind: 'hls',
+                        drm,
                         mime: 'application/vnd.apple.mpegurl',
                         quality: qualityFromAttributes(attributes),
                         bandwidth: Number(attributes.BANDWIDTH || attributes['AVERAGE-BANDWIDTH']) || 0,
@@ -946,8 +854,9 @@
                 if (uri && (line.includes('TYPE=AUDIO') || line.startsWith('#EXT-X-I-FRAME'))) {
                     upsertResource({
                         url: uri,
-                        baseUrl: item.url,
+                        baseUrl,
                         kind: 'hls',
+                        drm,
                         mime: 'application/vnd.apple.mpegurl',
                         quality: line.includes('TYPE=AUDIO') ? cleanShortText(stripQuotes(attributes.NAME || attributes.LANGUAGE || '音轨'), 40) : qualityFromAttributes(attributes),
                         bandwidth: Number(attributes.BANDWIDTH) || 0,
@@ -971,7 +880,7 @@
 
             if (line.startsWith('#EXT-X-MAP:')) {
                 const attributes = parseAttributeList(line);
-                rememberHlsSegment(stripQuotes(attributes.URI || ''), item.url);
+                rememberHlsSegment(stripQuotes(attributes.URI || ''), baseUrl);
                 continue;
             }
 
@@ -981,15 +890,10 @@
                 const keyFormat = stripQuotes(attributes.KEYFORMAT || '').toLowerCase();
                 const keyEncrypted = Boolean(method && method !== 'NONE');
                 encrypted = encrypted || keyEncrypted;
-                drm = drm || (keyEncrypted && /sample-aes|widevine|playready|fairplay|com\.apple\.streamingkeydelivery|edef8ba9|9a04f079/i.test(`${method} ${keyFormat}`));
+                drm = drm || (keyEncrypted && (method !== 'AES-128' || (keyFormat && keyFormat !== 'identity')));
                 if (method === 'AES-128') {
                     currentKeyUri = stripQuotes(attributes.URI || '');
-                    currentKeyIv = stripQuotes(attributes.IV || '');
                     currentKeyMethod = method;
-                } else if (method === 'NONE') {
-                    currentKeyUri = '';
-                    currentKeyIv = '';
-                    currentKeyMethod = '';
                 }
                 continue;
             }
@@ -1008,43 +912,26 @@
 
             if (line === '#EXT-X-ENDLIST') hasEndList = true;
             if (!line.startsWith('#') && expectingSegmentUri) {
-                rememberHlsSegment(line, item.url);
+                rememberHlsSegment(line, baseUrl);
                 expectingSegmentUri = false;
             }
         }
 
-        item.segmentCount = Math.max(item.segmentCount || 0, segmentCount);
-        item.duration = Math.max(item.duration || 0, duration);
-        item.encrypted = item.encrypted || encrypted;
-        item.drm = item.drm || drm;
-        if (segmentCount > 0) item.live = !hasEndList && !isVod;
-        // 保存 AES-128 解密所需信息
-        if (currentKeyMethod === 'AES-128' && currentKeyUri) {
-            item.hlsAesKeyUri = normalizeUrl(currentKeyUri, item.url) || currentKeyUri;
-            item.hlsAesIv = currentKeyIv;
-            item.hlsAesMethod = currentKeyMethod;
-            item.hlsMediaSequence = mediaSequence;
-        } else if (!encrypted) {
-            item.hlsAesKeyUri = '';
-            item.hlsAesIv = '';
-            item.hlsAesMethod = '';
-            item.hlsMediaSequence = 0;
-        }
-        // 缓存清单文本与关键属性，供“清空后重扫”秒级恢复（不依赖网络重拉）
-        if (item.manifestText) {
-            hlsManifestCache.set(item.url, {
-                text: item.manifestText,
-                segmentCount: item.segmentCount,
-                duration: item.duration,
-                encrypted: item.encrypted,
-                drm: item.drm,
-                live: item.live,
-                hlsAesKeyUri: item.hlsAesKeyUri,
-                hlsAesIv: item.hlsAesIv,
-                hlsAesMethod: item.hlsAesMethod,
-                hlsMediaSequence: item.hlsMediaSequence
-            });
-            if (hlsManifestCache.size > 50) hlsManifestCache.delete(hlsManifestCache.keys().next().value);
+        item.segmentCount = segmentCount;
+        item.duration = duration;
+        item.encrypted = encrypted;
+        item.drm = Boolean(item.drm || drm);
+        item.live = segmentCount > 0 && !hasEndList && !isVod;
+        item.hlsAesMethod = currentKeyMethod;
+        item.hlsAesKeyUri = normalizeUrl(currentKeyUri, baseUrl);
+        item.hlsMediaSequence = mediaSequence;
+        evictManifest(item.url);
+        if (segmentCount && !item.live && !item.drm) {
+            hlsManifestCache.set(item.url, { text, baseUrl, expires, page: location.href });
+            cachedChars += text.length;
+            while (hlsManifestCache.size > 50 || cachedChars > 8 * 1024 * 1024) {
+                evictManifest(hlsManifestCache.keys().next().value);
+            }
         }
         item.updatedAt = Date.now();
 
@@ -1056,7 +943,7 @@
         const attributes = {};
         const colon = line.indexOf(':');
         const input = colon >= 0 ? line.slice(colon + 1) : line;
-        const pattern = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi;
+        const pattern = /(?:^|,)\s*([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi;
         let match;
         while ((match = pattern.exec(input))) attributes[match[1].toUpperCase()] = match[2].trim();
         return attributes;
@@ -1078,7 +965,7 @@
     function qualityFromAttributes(attributes) {
         const resolution = stripQuotes(attributes.RESOLUTION || '');
         const match = resolution.match(/(\d+)x(\d+)/i);
-        if (match) return `${match[2]}p`;
+        if (match) return `${match[1]}x${match[2]}`;
         const name = stripQuotes(attributes.NAME || '');
         return cleanShortText(name, 40);
     }
@@ -1104,9 +991,11 @@
         let pendingByteRange = '';
         let currentMapIdentity = '';
         let hasMap = false;
-        let currentAesKeyUri = item.hlsAesKeyUri || '';
-        let currentAesIv = item.hlsAesIv || '';
-        let currentAesMethod = item.hlsAesMethod || '';
+        const baseUrl = item.manifestBase || item.url;
+        // KEY applies only to subsequent parts, never to earlier clear segments.
+        let currentAesKeyUri = '';
+        let currentAesIv = '';
+        let currentAesMethod = '';
         let mediaSequence = Number(item.hlsMediaSequence) || 0;
         let segmentIndex = 0;
 
@@ -1120,11 +1009,12 @@
             if (line.startsWith('#EXT-X-STREAM-INF:')) {
                 throw new Error('这是主清单，请选择已解析出的具体画质');
             }
-            if (line.startsWith('#EXT-X-KEY:') || line.startsWith('#EXT-X-SESSION-KEY:')) {
+            if (line.startsWith('#EXT-X-KEY:')) {
                 const attributes = parseAttributeList(line);
                 const method = String(attributes.METHOD || '').toUpperCase();
                 if (method === 'AES-128') {
-                    currentAesKeyUri = normalizeUrl(stripQuotes(attributes.URI || ''), item.url) || stripQuotes(attributes.URI || '');
+                    currentAesKeyUri = normalizeUrl(stripQuotes(attributes.URI || ''), baseUrl);
+                    if (!currentAesKeyUri) throw new Error('无效的 AES-128 密钥地址');
                     currentAesIv = stripQuotes(attributes.IV || '');
                     currentAesMethod = method;
                 } else if (method === 'NONE') {
@@ -1138,12 +1028,14 @@
             }
             if (line.startsWith('#EXT-X-MAP:')) {
                 const attributes = parseAttributeList(line);
-                const url = normalizeUrl(stripQuotes(attributes.URI || ''), item.url);
-                if (!url) continue;
+                const url = normalizeUrl(stripQuotes(attributes.URI || ''), baseUrl);
+                if (!url) throw new Error('无效的初始化分片地址');
                 const range = parseHlsByteRange(stripQuotes(attributes.BYTERANGE || ''), url, rangeEnds);
-                const identity = `${url}|${range || ''}`;
+                const identity = `${url}|${range}|${currentAesKeyUri}|${currentAesIv}`;
                 if (identity !== currentMapIdentity) {
-                    parts.push({ url, range, init: true });
+                    if (currentAesKeyUri && !currentAesIv) throw new Error('加密初始化分片缺少 IV');
+                    parts.push({ url, range, init: true, keyMethod: currentAesMethod,
+                        keyUri: currentAesKeyUri, keyIv: currentAesIv });
                     currentMapIdentity = identity;
                     hasMap = true;
                 }
@@ -1155,8 +1047,8 @@
             }
             if (line.startsWith('#')) continue;
 
-            const url = normalizeUrl(line, item.url);
-            if (!url) continue;
+            const url = normalizeUrl(line, baseUrl);
+            if (!url) throw new Error('无效的媒体分片地址');
             const range = parseHlsByteRange(pendingByteRange, url, rangeEnds);
             const part = { url, range, init: false };
             if (currentAesMethod === 'AES-128' && currentAesKeyUri) {
@@ -1170,28 +1062,30 @@
             pendingByteRange = '';
         }
 
-        const mediaParts = parts.filter((part) => !part.init);
-        if (!mediaParts.length) throw new Error('清单中没有可下载的媒体分片');
-        const firstExtension = extensionFromUrl(mediaParts[0].url);
+        if (!segmentIndex || segmentIndex !== item.segmentCount) throw new Error('清单分片数量不完整');
+        const firstExtension = extensionFromUrl(parts.find(part => !part.init).url);
         const fragmentedMp4 = hasMap || ['m4s', 'mp4', 'cmfv', 'cmfa'].includes(firstExtension);
         const extension = fragmentedMp4 ? 'mp4' : firstExtension === 'aac' ? 'aac' : 'ts';
         const mime = fragmentedMp4 ? 'video/mp4' : extension === 'aac' ? 'audio/aac' : 'video/mp2t';
-        return { parts, extension, mime, segmentCount: mediaParts.length };
+        return { parts, extension, mime, segmentCount: segmentIndex };
     }
 
     function parseHlsByteRange(value, url, rangeEnds) {
         if (!value) return '';
         const match = String(value).match(/^(\d+)(?:@(\d+))?$/);
-        if (!match) return '';
+        if (!match) throw new Error('无效的 HLS BYTERANGE');
         const length = Number(match[1]);
-        const start = match[2] === undefined ? Number(rangeEnds.get(url) || 0) : Number(match[2]);
-        if (!Number.isSafeInteger(length) || length <= 0 || !Number.isSafeInteger(start) || start < 0) return '';
+        const start = match[2] === undefined ? rangeEnds.get(url) : Number(match[2]);
+        if (length <= 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(start + length)) {
+            throw new Error('无效的 HLS BYTERANGE 偏移或长度');
+        }
         const end = start + length - 1;
         rangeEnds.set(url, end + 1);
         return `bytes=${start}-${end}`;
     }
 
-    function parseDashManifest(item, text) {
+    function parseDashManifest(item, text, baseUrl = item.url) {
+        if (item.manifestText === text && item.manifestBase === baseUrl && !item.childrenRemoved) return;
         try {
             const documentNode = new DOMParser().parseFromString(text, 'application/xml');
             if (documentNode.querySelector('parsererror')) return;
@@ -1206,9 +1100,11 @@
 
             item.kind = 'dash';
             item.mime = item.mime || 'application/dash+xml';
-            item.manifestText = text.slice(0, MAX_MANIFEST_BYTES);
-            item.representationCount = Math.max(item.representationCount || 0, representations.length);
-            item.duration = Math.max(item.duration || 0, duration);
+            item.manifestText = text;
+            item.manifestBase = baseUrl;
+            item.childrenRemoved = false;
+            item.representationCount = representations.length;
+            item.duration = duration;
             item.drm = item.drm || drm;
             item.updatedAt = Date.now();
 
@@ -1217,7 +1113,7 @@
                 if (!baseNode || !baseNode.textContent.trim()) continue;
                 const adaptation = representation.closest('AdaptationSet');
                 const mime = representation.getAttribute('mimeType') || adaptation?.getAttribute('mimeType') || '';
-                const directUrl = normalizeUrl(baseNode.textContent.trim(), item.url);
+                const directUrl = normalizeUrl(baseNode.textContent.trim(), baseUrl);
                 if (!directUrl || new URL(directUrl).pathname.endsWith('/')) continue;
                 const kind = classifyResource(directUrl, mime);
                 if (kind !== 'video' && kind !== 'audio') continue;
@@ -1256,146 +1152,118 @@
 
     function requestManifest(item, userInitiated = true) {
         if (!item || (item.kind !== 'hls' && item.kind !== 'dash')) return Promise.resolve();
-        if (manifestRequests.has(item.url)) return manifestRequests.get(item.url);
+        if (manifestRequests.has(item.url)) return manifestRequests.get(item.url).promise;
 
         item.probeState = 'loading';
         item.probeError = '';
         scheduleRender(false);
 
-        // APK 对齐：be/w.F:1255 显式透传 Referer/Origin/Cookie 并按 Content-Type charset 解码
-        const doFetchText = (fetchUrl, fetchReferrer, fetchHeaders, fetchCredentials) => {
-            const cred = fetchCredentials || 'include';
-            // 补齐 APK 透传的 Origin/Cookie（对应 be/w.F:1939 Origin + CookieManager.getCookie）
-            const enrichedHeaders = { ...(fetchHeaders || {}) };
-            try {
-                if (!enrichedHeaders.Origin && location.origin && location.origin !== 'null') enrichedHeaders.Origin = location.origin;
-                // 同源时尝试携带 Cookie（GM 无法自动带 httpOnly，但可透传 document.cookie）
-                if (cred !== 'omit' && !enrichedHeaders.Cookie) {
-                    const host = (() => { try { return new URL(fetchUrl).host; } catch(_) { return ''; } })();
-                    if (host && location.host === host && document.cookie) enrichedHeaders.Cookie = document.cookie.slice(0, 4096);
-                }
-                // 显式过滤 APK 排除的头（Host/Connection/Content-Length），避免 GM 报错
-                delete enrichedHeaders.Host; delete enrichedHeaders.host;
-                delete enrichedHeaders.Connection; delete enrichedHeaders['Content-Length'];
-            } catch(_) {}
-            // charset 解析（对齐 be/w.F:1551-1878 的 Content-Type ; charset= 逻辑）
-            const parseCharset = (contentType) => {
-                if (!contentType) return 'UTF-8';
-                const parts = String(contentType).split(';');
-                for (const p of parts) {
-                    const t = p.trim().toLowerCase();
-                    if (t.startsWith('charset=')) {
-                        const v = t.slice(8).replace(/^["']|["']$/g, '').trim();
-                        if (v) return v;
-                    }
-                }
-                return 'UTF-8';
-            };
-            const decodeWithCharset = (buffer, contentType) => {
-                const label = parseCharset(contentType);
-                try { return new TextDecoder(label).decode(buffer); }
-                catch(_) { try { return new TextDecoder('utf-8').decode(buffer); } catch(__) { return new TextDecoder().decode(buffer); } }
-            };
-            if (typeof GM_xmlhttpRequest === 'function') {
-                return new Promise((resolve, reject) => {
-                    GM_xmlhttpRequest({
-                        method: 'GET',
-                        url: fetchUrl,
-                        headers: enrichedHeaders,
-                        anonymous: cred === 'omit',
-                        timeout: 15000,
-                        responseType: 'arraybuffer',
-                        onload: (response) => {
-                            if (response.status < 200 || response.status >= 400) {
-                                reject(new Error(`HTTP ${response.status}`));
-                                return;
-                            }
-                            const mime = headerValue(response.responseHeaders, 'content-type');
-                            // 优先按 charset 解码 ArrayBuffer，失败回退到 responseText
-                            let body = '';
-                            try {
-                                const buf = response.response;
-                                if (buf instanceof ArrayBuffer) body = decodeWithCharset(buf, mime);
-                                else if (buf && typeof buf.byteLength === 'number') body = decodeWithCharset(buf, mime);
-                                else body = String(response.responseText || response.response || '');
-                            } catch(_) { body = String(response.responseText || response.response || ''); }
-                            body = body.slice(0, MAX_MANIFEST_BYTES);
-                            inspectResponse({
-                                url: response.finalUrl || fetchUrl,
-                                mime,
-                                body,
-                                source: '清单解析',
-                                pageUrl: item.pageUrl,
-                                pageTitle: item.pageTitle,
-                                referrer: item.referrer
-                            });
-                            resolve();
-                        },
-                        onerror: () => reject(new Error('网络请求失败')),
-                        ontimeout: () => reject(new Error('请求超时'))
-                    });
-                });
-            }
-            return fetch(fetchUrl, { credentials: cred, referrer: fetchReferrer || location.href, headers: enrichedHeaders })
-                .then(async (response) => {
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                    const mime = response.headers.get('content-type') || '';
-                    const buf = await response.arrayBuffer();
-                    // 按 Content-Type charset 解码（APK 逻辑）
-                    const text = decodeWithCharset(buf, mime);
-                    return text;
-                })
-                .then((body) => {
-                    inspectResponse({
-                        url: fetchUrl,
-                        body: body.slice(0, MAX_MANIFEST_BYTES),
-                        source: '清单解析',
-                        pageUrl: item.pageUrl,
-                        pageTitle: item.pageTitle,
-                        referrer: item.referrer
-                    });
-                });
-        };
-
-        const request = (async () => {
-            const referrersToTry = [item.referrer, '', location.href].filter((v, i, a) => v !== undefined && a.indexOf(v) === i);
-            const credsToTry = ['include', 'omit', 'same-origin'];
-            let lastError = null;
-            for (const cred of credsToTry) {
-                for (const ref of referrersToTry) {
-                    const headers = ref ? { Referer: ref } : {};
-                    try {
-                        await doFetchText(item.url, ref, headers, cred);
-                        return;
-                    } catch (error) {
-                        lastError = error;
-                        const isCors = String(error.message).includes('Failed to fetch') || String(error.message).includes('CORS');
-                        const isHttp = String(error.message).includes('HTTP 403') || String(error.message).includes('HTTP 401');
-                        console.debug('[视频嗅探] 清单拉取失败，尝试回退', item.url, 'cred', cred, 'referrer', ref, error.message);
-                        if (isCors || isHttp) continue;
-                        if (ref !== referrersToTry[referrersToTry.length - 1] || cred !== credsToTry[credsToTry.length - 1]) continue;
-                        throw error;
-                    }
-                }
-            }
-            throw lastError || new Error('清单拉取失败');
-        })();
-
-        const tracked = request.then(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        const promise = requestMedia(item.url, '', signal, true).then(({ body, baseUrl }) => {
+            if (signal.aborted || resources.get(item.url) !== item) return;
+            parseManifestText(item, body, baseUrl);
+            if (!body || item.manifestText !== body) throw new Error('响应不是有效的媒体清单');
             item.probeState = 'done';
-            item.probeError = '';
             if (userInitiated) showToast('清单解析完成');
-        }).catch((error) => {
+        }).catch(error => {
+            if (signal.aborted) return;
             item.probeState = 'error';
             item.probeError = cleanShortText(error.message || '解析失败', 100);
             if (userInitiated) showToast(`清单解析失败：${item.probeError}`);
         }).finally(() => {
-            manifestRequests.delete(item.url);
+            if (manifestRequests.get(item.url)?.controller === controller) manifestRequests.delete(item.url);
             scheduleRender(false);
         });
+        manifestRequests.set(item.url, { controller, promise });
+        return promise;
+    }
 
-        manifestRequests.set(item.url, tracked);
-        return tracked;
+    function sameOrigin(url) {
+        const origin = new URL(url).origin;
+        return origin !== 'null' && origin === location.origin;
+    }
+
+    function safeReferrer(item) {
+        const ref = normalizeUrl(item.referrer);
+        if (!ref || !sameOrigin(ref) || (ref.startsWith('https:') && item.url.startsWith('http:'))) return '';
+        return sameOrigin(item.url) ? ref : location.origin + '/';
+    }
+
+    function gmGet(url, headers, signal, manifest) {
+        return new Promise((resolve, reject) => {
+            let handle;
+            const abort = () => {
+                reject(createAbortError());
+                try { handle?.abort(); } catch (_) {}
+            };
+            const finish = (fn, value) => {
+                signal.removeEventListener('abort', abort);
+                fn(value);
+            };
+            signal.addEventListener('abort', abort, { once: true });
+            try {
+                handle = GM_xmlhttpRequest({
+                    method: 'GET', url, headers, anonymous: !sameOrigin(url),
+                    responseType: 'arraybuffer', timeout: manifest ? 15000 : 30000,
+                    onload: response => finish(resolve, response),
+                    onabort: () => finish(reject, createAbortError()),
+                    onerror: () => finish(reject, new Error('网络请求失败')),
+                    ontimeout: () => finish(reject, new Error('请求超时')),
+                    onprogress: manifest ? event => {
+                        if (event.loaded > MAX_MANIFEST_BYTES) {
+                            finish(reject, new RangeError('清单过大'));
+                            handle?.abort();
+                        }
+                    } : undefined
+                });
+            } catch (error) { finish(reject, error); }
+        });
+    }
+
+    async function requestMedia(url, range, signal, manifest = false) {
+        if (signal.aborted) throw createAbortError();
+        const headers = range ? { Range: range } : {};
+        let gm;
+        if (typeof GM_xmlhttpRequest === 'function') {
+            try {
+                gm = await gmGet(url, headers, signal, manifest);
+            } catch (error) {
+                if (signal.aborted || isAbortError(error) || error instanceof RangeError || !nativeFetch) throw error;
+            }
+        }
+        if (signal.aborted) throw createAbortError();
+        // Do not synthesize browser-controlled headers, including on redirects/retries.
+        // A WebView may expose GM but deny the host. Let the browser try its normal referrer policy once.
+        if (gm && nativeFetch && [0, 401, 403].includes(gm.status)) gm = null;
+        const response = gm || await nativeFetch(url, { headers, signal, credentials: 'same-origin' });
+        const status = response.status;
+        if (!(status >= 200 && status < 300)) {
+            throw Object.assign(new Error(`HTTP ${status}`), { status });
+        }
+        const header = name => gm ? headerValue(gm.responseHeaders, name) : response.headers.get(name);
+        if (range) {
+            const actual = header('content-range');
+            if (status !== 206 || (actual && actual.split('/')[0].replace(/^bytes /i, 'bytes=') !== range)) {
+                if (!gm) response.body?.cancel().catch(() => {});
+                throw new RangeError('服务器未返回指定的 HLS 字节范围');
+            }
+        }
+        if (manifest) {
+            const baseUrl = normalizeUrl(gm ? gm.finalUrl : response.url, url) || url;
+            if (!gm) return { baseUrl, body: await readResponseTextLimited(response, MAX_MANIFEST_BYTES) };
+            const data = gm.response ?? gm.responseText;
+            if ((data?.byteLength ?? data?.length) > MAX_MANIFEST_BYTES) throw new RangeError('清单过大');
+            const body = typeof data === 'string' ? data : textDecoder(header('content-type')).decode(await toArrayBuffer(data));
+            return { baseUrl, body };
+        }
+        const buffer = gm ? await toArrayBuffer(gm.response) : await response.arrayBuffer();
+        if (!buffer.byteLength) throw new Error('分片为空');
+        if (range) {
+            const [start, end] = range.slice(6).split('-').map(Number);
+            if (buffer.byteLength !== end - start + 1) throw new RangeError('HLS 分片长度不匹配');
+        }
+        return buffer;
     }
 
     function headerValue(rawHeaders, name) {
@@ -1512,24 +1380,8 @@
         fullscreenButton.addEventListener('click', toggleDialogFullscreen);
         scanButton.addEventListener('click', () => {
             scanDocument();
-            performance.getEntriesByType('resource').forEach((entry) => {
-                const url = normalizeUrl(entry.name, location.href);
-                const kindHint = entry.initiatorType === 'video' ? 'video' : entry.initiatorType === 'audio' ? 'audio' : '';
-                const kind = url ? classifyResource(url, '', kindHint) : '';
-                if (kind) {
-                    const item = upsertResource({
-                        url,
-                        kind,
-                        size: Number(entry.encodedBodySize || entry.transferSize) || 0,
-                        source: `Performance/${entry.initiatorType || 'resource'}`,
-                        ...currentPageInfo()
-                    });
-                    // 对未解析的 HLS/DASH 主动拉取清单，修复“清空后重扫仅显示下载清单”
-                    if (item && (item.kind === 'hls' || item.kind === 'dash') && !item.manifestText && !manifestRequests.has(item.url)) {
-                        requestManifest(item, false);
-                    }
-                }
-            });
+            seenPerformanceUrls.clear();
+            scanPerformance();
             // 对已有但未解析的 HLS 也尝试拉取
             for (const item of resources.values()) {
                 if ((item.kind === 'hls' || item.kind === 'dash') && !item.manifestText && !manifestRequests.has(item.url)) {
@@ -1542,7 +1394,10 @@
             clearAllResources();
             showToast('资源列表已清空');
         });
-        dialog.addEventListener('close', () => fab.focus());
+        dialog.addEventListener('close', () => {
+            list.replaceChildren();
+            fab.focus();
+        });
         installDialogLightDismiss(dialog);
 
         renderUi();
@@ -1779,8 +1634,9 @@
             .vrd-player-panel { display: flex; flex-direction: column; width: 100%; }
             .vrd-player-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid rgba(148,163,184,.15); background: #0c1325; }
             .vrd-player-title { margin: 0; color: #f8fafc; font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-            .vrd-player-wrap { position: relative; width: 100%; background: #000; display: flex; justify-content: center; align-items: center; min-height: 200px; }
-            .vrd-player-video { width: 100%; max-height: 75dvh; object-fit: contain; outline: none; }
+            .vrd-player-dialog { max-width: calc(75vh * var(--vrd-ratio, 100) + 2px); max-width: calc(75dvh * var(--vrd-ratio, 100) + 2px); }
+            .vrd-player-wrap { position: relative; width: 100%; background: #000; display: flex; justify-content: center; align-items: center; }
+            .vrd-player-video { position: static; width: 100%; height: auto; min-width: 0; max-height: 75vh; max-height: 75dvh; object-fit: contain; outline: none; }
             @media (prefers-reduced-motion: reduce) {
                 .vrd-fab, .vrd-fab[data-flash="true"], .vrd-toast { animation: none; transition: none; }
             }
@@ -1848,19 +1704,18 @@
             createUi();
             if (!ui) return;
         }
-        renderUi();
         if (typeof ui.dialog.showModal === 'function') {
             if (!ui.dialog.open) ui.dialog.showModal();
         } else {
             ui.dialog.setAttribute('open', '');
         }
+        renderUi();
     }
 
     function scheduleRender(isNewResource) {
         if (isNewResource) {
             unannouncedCount += 1;
-            clearTimeout(announceTimer);
-            announceTimer = window.setTimeout(announceNewResources, 450);
+            if (!announceTimer) announceTimer = window.setTimeout(announceNewResources, 450);
         }
         if (renderTimer) return;
         renderTimer = window.setTimeout(() => {
@@ -1870,49 +1725,51 @@
     }
 
     function announceNewResources() {
+        announceTimer = 0;
         if (!ui || !unannouncedCount) return;
         ui.liveRegion.textContent = `新发现 ${unannouncedCount} 个媒体资源`;
         unannouncedCount = 0;
     }
 
     function clearAllResources() {
-        for (const controller of hlsDownloadTasks.values()) controller.abort();
-        for (const item of resources.values()) releasePreparedDownload(item);
-        resources.clear();
+        scanGeneration++;
+        ui?.closePlayer?.();
+        for (const item of resources.values()) removeResource(item);
+        scannedScripts = new WeakSet();
+        unannouncedCount = 0;
         seenPerformanceUrls.clear();
         knownHlsSegmentUrls.clear();
-        hlsAesKeyCache.clear();
-        // scannedScripts 是 WeakSet，无法清空，重新创建
-        // 保留 blobMediaSeen 状态重置
         blobMediaSeen = false;
         scheduleRender(false);
     }
 
+    function resourcePriority(item) {
+        if (item.kind === 'video' || item.kind === 'audio') return 0;
+        if (item.sources.has('HLS 音轨') || item.sources.has('HLS I-Frame')) return 4;
+        if (canDownloadHlsVideo(item)) return 1;
+        if (item.kind === 'hls') return 2;
+        return item.kind === 'dash' ? 3 : 9;
+    }
+
+    function compareResources(a, b) {
+        return resourcePriority(a) - resourcePriority(b)
+            || b.bandwidth - a.bandwidth || b.discoveredAt - a.discoveredAt;
+    }
+
     function renderUi(flash = false) {
         if (!ui) return;
-        const items = [...resources.values()].sort((a, b) => {
-            const priority = (item) => {
-                if (item.kind === 'video' || item.kind === 'audio') return 0;
-                if (canDownloadHlsVideo(item)) return 1;
-                if (item.kind === 'hls') return 2;
-                if (item.kind === 'dash') return 3;
-                if (item.kind === 'image') return 9;
-                return 9;
-            };
-            return priority(a) - priority(b)
-                || Number(b.bandwidth || 0) - Number(a.bandwidth || 0)
-                || b.discoveredAt - a.discoveredAt;
-        });
-        const directCount = items.filter((item) => item.kind === 'video' || item.kind === 'audio').length;
-        const manifestCount = items.length - directCount;
-
-        ui.fab.dataset.active = String(items.length > 0);
-        ui.fab.dataset.flash = String(Boolean(flash && items.length));
-        ui.fab.setAttribute('aria-label', `打开视频资源列表，已发现 ${items.length} 项`);
+        const count = resources.size;
+        ui.fab.dataset.active = String(count > 0);
+        ui.fab.dataset.flash = String(Boolean(flash && count));
+        ui.fab.setAttribute('aria-label', `打开视频资源列表，已发现 ${count} 项`);
         const badge = ui.fab.querySelector('.vrd-badge');
-        badge.textContent = items.length > 99 ? '99+' : String(items.length);
-        badge.dataset.visible = String(items.length > 0);
+        badge.textContent = count > 99 ? '99+' : String(count);
+        badge.dataset.visible = String(count > 0);
         if (flash) window.setTimeout(() => { if (ui) ui.fab.dataset.flash = 'false'; }, 850);
+        if (!ui.dialog.hasAttribute('open')) return;
+        const items = [...resources.values()].sort(compareResources);
+        const directCount = items.filter(item => item.kind === 'video' || item.kind === 'audio').length;
+        const manifestCount = items.filter(item => item.kind === 'hls' || item.kind === 'dash').length;
 
         ui.summary.textContent = items.length
             ? `已发现 ${directCount} 个直链、${manifestCount} 个流媒体清单`
@@ -1920,11 +1777,9 @@
                 ? '检测到 Blob/MSE 播放；请继续播放，等待清单或网络资源出现'
                 : '正在监听网页媒体请求';
         ui.empty.hidden = items.length > 0;
-        ui.list.replaceChildren();
-
         const fragment = document.createDocumentFragment();
         for (const item of items) fragment.append(createResourceRow(item));
-        ui.list.append(fragment);
+        ui.list.replaceChildren(fragment);
     }
 
     function createResourceRow(item) {
@@ -2022,9 +1877,7 @@
         copyButton.addEventListener('click', () => copyText(item.url, '资源链接已复制'));
         const removeButton = actionButton('移除');
         removeButton.addEventListener('click', () => {
-            hlsDownloadTasks.get(item.url)?.abort();
-            releasePreparedDownload(item);
-            resources.delete(item.url);
+            removeResource(item);
             scheduleRender(false);
         });
         actions.append(openButton, copyButton, removeButton);
@@ -2032,7 +1885,7 @@
         row.append(head, link, meta);
         if (item.probeError) row.append(createElement('p', 'vrd-meta vrd-error', `清单解析失败：${item.probeError}`));
         if (item.drm) row.append(createElement('p', 'vrd-meta vrd-error', '该清单声明了 DRM/受保护媒体，脚本不提供解密或下载操作。'));
-        else if (item.encrypted) row.append(createElement('p', 'vrd-meta', '该 HLS 使用加密分片，浏览器内合并不可用，可复制 FFmpeg 命令下载。'));
+        else if (item.encrypted) row.append(createElement('p', 'vrd-meta', 'AES-128 分片合并需要浏览器支持 WebCrypto。'));
         if (item.downloadMessage) row.append(createElement('p', 'vrd-download-status', item.downloadMessage));
         row.append(actions);
         return row;
@@ -2174,21 +2027,16 @@
         scheduleRender(false);
 
         let writable = null;
+        let opfs = null;
         try {
             let fileHandle = null;
             if (pickerAttempt.promise) {
                 try {
                     fileHandle = await pickerAttempt.promise;
                 } catch (error) {
-                    if (isAbortError(error)) {
-                        console.debug('[视频嗅探] 保存位置选择已取消，改用浏览器下载', error);
-                        item.downloadMessage = '已取消直接保存，正在改用浏览器下载。';
-                        showToast(item.downloadMessage);
-                    } else {
-                        console.debug('[视频嗅探] 文件选择器不可用，改用内存合并', error);
-                        item.downloadMessage = `系统保存窗口不可用（${cleanShortText(error.message || error.name || '调用失败', 80)}），正在改用浏览器下载。`;
-                        showToast(item.downloadMessage);
-                    }
+                    if (isAbortError(error)) throw error;
+                    item.downloadMessage = `系统保存窗口不可用（${cleanShortText(error.message || error.name || '调用失败', 80)}），正在改用浏览器下载。`;
+                    showToast(item.downloadMessage);
                 }
             } else if (pickerAttempt.error) {
                 console.debug('[视频嗅探] 文件选择器调用失败', pickerAttempt.error);
@@ -2198,108 +2046,52 @@
             if (controller.signal.aborted) throw createAbortError();
             if (fileHandle) writable = await fileHandle.createWritable();
 
-            // 大文件无 picker 时尝试 OPFS 流式落盘，避免 512MB 内存限制（Via/移动端亦可用）
-            let opfsHandle = null;
-            let useOpfs = false;
-            if (!writable && typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.getDirectory === 'function') {
-                try {
-                    const opfs = await getOpfsWritable(`__sniffer_${Date.now()}_${outputName}`, controller.signal);
-                    if (opfs) {
-                        opfsHandle = opfs.handle;
-                        writable = opfs.writable;
-                        useOpfs = true;
-                        console.debug('[视频嗅探] 已启用 OPFS 流式写入', outputName);
-                    }
-                } catch (e) {
-                    console.debug('[视频嗅探] OPFS 启用失败，回退内存', e);
-                }
+            if (!writable) {
+                opfs = await getOpfsWritable();
+                writable = opfs?.writable;
             }
-
+            if (controller.signal.aborted) throw createAbortError();
             item.downloadState = 'downloading';
             item.downloadMessage = writable
-                ? (useOpfs ? '正在下载并写入本地文件（OPFS），请勿关闭页面。' : '正在下载并写入所选文件，请勿关闭页面。')
+                ? (opfs ? '正在下载并写入临时文件（OPFS），请勿关闭页面。' : '正在下载并写入所选文件，请勿关闭页面。')
                 : '正在下载并合并分片，完成后将弹出浏览器下载。';
             scheduleRender(false);
             const chunks = [];
             let totalBytes = 0;
-            let completed = 0;
-            const concurrency = 4;
-
-            let skippedCount = 0;
-            for (let index = 0; index < plan.parts.length; index += concurrency) {
-                const batch = plan.parts.slice(index, index + concurrency);
-                const results = await Promise.allSettled(batch.map((part) => requestHlsPart(part, item, controller.signal)));
-                for (let i = 0; i < results.length; i++) {
-                    const result = results[i];
-                    const part = batch[i];
-                    if (result.status === 'rejected') {
-                        const err = result.reason;
-                        if (isAbortError(err)) throw err;
-                        const is404 = String(err.message).includes('404') || String(err.message).includes('403');
-                        if (is404) {
-                            console.debug('[视频嗅探] 分片 404/403 已跳过，继续下载', part.url, err.message);
-                            skippedCount += 1;
-                            completed += 1;
-                            item.downloadProgress = Math.round((completed / plan.parts.length) * 100);
-                            continue;
-                        }
-                        throw err;
-                    }
-                    const rawBuffer = result.value;
-                    const buffer = unwrapImageSegment(rawBuffer);
-                    if (controller.signal.aborted) throw createAbortError();
-                    totalBytes += buffer.byteLength;
-                    if (!writable && totalBytes > MAX_MEMORY_DOWNLOAD_BYTES) {
-                        throw new Error('视频超过 512 MB，请使用支持流式写盘的 Chrome/Edge，或复制 FFmpeg 命令下载');
-                    }
-                    if (writable) await writable.write(buffer);
-                    else chunks.push(buffer);
-                    completed += 1;
-                    item.downloadProgress = Math.round((completed / plan.parts.length) * 100);
-                    item.downloadBytes = totalBytes;
+            let lastUpdate = 0;
+            await streamHlsParts(plan.parts, controller.signal, async (buffer, completed) => {
+                totalBytes += buffer.byteLength;
+                if (!writable && totalBytes > MAX_MEMORY_DOWNLOAD_BYTES) {
+                    throw new Error('视频超过 512 MB，请使用支持流式写盘的浏览器或 FFmpeg');
                 }
-                scheduleRender(false);
-                await yieldToMain();
-            }
-            if (skippedCount > 0) {
-                console.debug(`[视频嗅探] 共跳过 ${skippedCount} 个失效分片`);
-            }
-
+                if (writable) await writable.write(buffer);
+                else chunks.push(buffer);
+                if (Date.now() - lastUpdate >= 200) {
+                    lastUpdate = Date.now();
+                    item.downloadProgress = Math.round(completed * 100 / plan.parts.length);
+                    item.downloadBytes = totalBytes;
+                    scheduleRender(false);
+                    await yieldToMain();
+                }
+            });
+            if (controller.signal.aborted) throw createAbortError();
             item.downloadState = 'saving';
             scheduleRender(false);
             if (writable) {
                 await writable.close();
                 writable = null;
-                if (useOpfs && opfsHandle) {
-                    try {
-                        const file = await opfsHandle.getFile();
-                        const blob = file.slice(0, file.size, plan.mime);
-                        prepareBrowserDownload(item, blob, outputName);
-                        item.downloadMessage = skippedCount > 0
-                            ? `视频已保存至本地，共 ${plan.segmentCount} 个分片（跳过 ${skippedCount} 个）。`
-                            : `视频已保存至本地，共 ${plan.segmentCount} 个分片。`;
-                    } catch (e) {
-                        console.debug('[视频嗅探] OPFS 读取失败', e);
-                        item.downloadMessage = skippedCount > 0
-                            ? `视频已保存，共 ${plan.segmentCount} 个分片（跳过 ${skippedCount} 个）。`
-                            : `视频已保存，共 ${plan.segmentCount} 个分片。`;
-                    }
-                } else {
-                    item.downloadMessage = skippedCount > 0
-                        ? `视频已保存，共 ${plan.segmentCount} 个分片（跳过 ${skippedCount} 个失效分片）。`
-                        : `视频已保存，共 ${plan.segmentCount} 个分片。`;
-                }
+                if (opfs) {
+                    const file = await opfs.handle.getFile();
+                    if (controller.signal.aborted) throw createAbortError();
+                    item.removeTemp = opfs.remove;
+                    prepareBrowserDownload(item, file.slice(0, file.size, plan.mime), outputName);
+                    opfs = null;
+                } else item.downloadMessage = `视频已保存，共 ${plan.segmentCount} 个分片。`;
             } else {
-                const blob = new Blob(chunks, { type: plan.mime });
-                prepareBrowserDownload(item, blob, outputName);
-                if (skippedCount > 0) {
-                    item.downloadMessage += `（跳过 ${skippedCount} 个失效分片）`;
-                }
+                prepareBrowserDownload(item, new Blob(chunks, { type: plan.mime }), outputName);
             }
             item.mediaSize = totalBytes;
-            showToast(skippedCount > 0
-                ? `视频下载完成，共 ${plan.segmentCount} 个分片（跳过 ${skippedCount} 个失效分片，可能存在短暂卡顿）`
-                : `视频下载完成，共 ${plan.segmentCount} 个分片`);
+            showToast(item.downloadMessage);
         } catch (error) {
             controller.abort();
             if (writable) {
@@ -2313,7 +2105,8 @@
             else item.downloadMessage = `视频下载失败：${cleanShortText(error.message || '未知错误', 120)}`;
             showToast(item.downloadMessage);
         } finally {
-            hlsDownloadTasks.delete(item.url);
+            if (opfs) await opfs.remove();
+            if (hlsDownloadTasks.get(item.url) === controller) hlsDownloadTasks.delete(item.url);
             item.downloadState = '';
             item.downloadProgress = 0;
             item.downloadBytes = 0;
@@ -2426,6 +2219,8 @@
     function releasePreparedDownload(item) {
         if (item?.readyDownloadUrl) URL.revokeObjectURL(item.readyDownloadUrl);
         if (!item) return;
+        item.removeTemp?.();
+        item.removeTemp = null;
         item.readyDownloadUrl = '';
         item.readyDownloadName = '';
         item.readyDownloadBlob = null;
@@ -2453,130 +2248,64 @@
         }
     }
 
-    async function requestHlsPart(part, item, signal) {
-        const headers = { Accept: '*/*' };
-        if (item.referrer) headers.Referer = item.referrer;
-        if (part.range) headers.Range = part.range;
+    async function getOpfsWritable() {
+        if (!navigator.storage?.getDirectory) return null;
+        let remove;
+        try {
+            const root = await navigator.storage.getDirectory();
+            const name = `__sniffer_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+            const handle = await root.getFileHandle(name, { create: true });
+            remove = () => root.removeEntry(name).catch(() => {});
+            return { handle, writable: await handle.createWritable(), remove };
+        } catch (_) {
+            await remove?.();
+            return null;
+        }
+    }
+
+    async function streamHlsParts(parts, signal, write) {
+        const keys = new Map();
+        const pending = [];
+        let next = 0;
+        // Bound both in-flight requests and out-of-order buffers behind a slow part.
+        function fill() {
+            while (next < parts.length && pending.length < 4 && !signal.aborted) {
+                pending.push(requestHlsPart(parts[next++], keys, signal)
+                    .then(buffer => ({ buffer }), error => ({ error })));
+            }
+        }
+        fill();
+        for (let i = 0; i < parts.length; i++) {
+            if (signal.aborted) throw createAbortError();
+            const result = await pending.shift();
+            if (result.error) throw result.error;
+            if (signal.aborted) throw createAbortError();
+            fill();
+            await write(result.buffer, i + 1);
+        }
+    }
+
+    async function requestHlsPart(part, keys, signal) {
 
         let lastError = null;
         for (let attempt = 1; attempt <= 3; attempt += 1) {
             if (signal.aborted) throw createAbortError();
             try {
-                let buffer = await requestBinary(part.url, headers, item.referrer, signal);
+                let buffer = await requestMedia(part.url, part.range, signal);
                 if (part.keyMethod === 'AES-128' && part.keyUri) {
-                    buffer = await decryptAes128Segment(buffer, part.keyUri, part.keyIv, part.seq || 0, item.referrer, signal);
+                    const key = await fetchAesKey(part.keyUri, keys, signal);
+                    const iv = parseAesIv(part.keyIv, part.seq || 0);
+                    buffer = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, key, buffer);
                 }
-                return unwrapImageSegment(buffer);
+                return part.init || part.range ? buffer : unwrapImageSegment(buffer);
             } catch (error) {
-                if (isAbortError(error)) throw error;
+                if (isAbortError(error) || error instanceof RangeError ||
+                    (error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status))) throw error;
                 lastError = error;
                 if (attempt < 3) await waitWithSignal(300 * attempt, signal);
             }
         }
         throw lastError || new Error('分片下载失败');
-    }
-
-    function requestBinary(url, headers, referrer, signal) {
-        // APK 对齐：透传 Referer/Origin/Cookie（be/w.F:1939 + CookieManager），同时兼容 GM 与 fetch
-        const buildEnrichedHeaders = (base) => {
-            const h = { ...(base || {}) };
-            try {
-                if (!h.Origin && location.origin && location.origin !== 'null') h.Origin = location.origin;
-                if (!h.Referer && referrer) h.Referer = referrer;
-                // 同源 Cookie 透传（APK 用 CookieManager.getCookie）
-                if (!h.Cookie) {
-                    try { const u = new URL(url); if (location.host === u.host && document.cookie) h.Cookie = document.cookie.slice(0, 4096); } catch(_) {}
-                }
-                delete h.Host; delete h.host; delete h.Connection; delete h['Content-Length'];
-            } catch(_) {}
-            return h;
-        };
-        const enrichedForGm = buildEnrichedHeaders(headers);
-        const fetchFallback = () => {
-            const fetchHeaders = {};
-            if (headers.Range) fetchHeaders.Range = headers.Range;
-            // 对齐 APK：首次带 Referer/Origin/Cookie，失败回退到裸请求
-            const withCredHeaders = buildEnrichedHeaders(fetchHeaders);
-            return fetch(url, {
-                credentials: 'include',
-                headers: withCredHeaders,
-                referrer: referrer || location.href,
-                signal
-            }).then((response) => {
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                if (headers.Range && response.status !== 206) throw new Error('服务器不支持 HLS 范围分片请求');
-                return response.arrayBuffer();
-            }).catch((error) => {
-                if (isAbortError(error)) throw error;
-                // 二次回退：尝试无 referrer 且无 credentials 的裸请求
-                return fetch(url, { signal }).then((response) => {
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                    return response.arrayBuffer();
-                });
-            });
-        };
-
-        if (typeof GM_xmlhttpRequest === 'function') {
-            return new Promise((resolve, reject) => {
-                let requestHandle = null;
-                let settled = false;
-                const finish = (callback, value) => {
-                    if (settled) return;
-                    settled = true;
-                    signal.removeEventListener('abort', abortRequest);
-                    callback(value);
-                };
-                const abortRequest = () => {
-                    try {
-                        requestHandle?.abort();
-                    } catch (_) {
-                        // Ignore abort errors from userscript managers.
-                    }
-                    finish(reject, createAbortError());
-                };
-
-                if (signal.aborted) {
-                    abortRequest();
-                    return;
-                }
-                signal.addEventListener('abort', abortRequest, { once: true });
-                try {
-                    requestHandle = GM_xmlhttpRequest({
-                        method: 'GET',
-                        url,
-                        headers: enrichedForGm,
-                        anonymous: false,
-                        timeout: 30000,
-                        responseType: 'arraybuffer',
-                        onload: async (response) => {
-                            try {
-                                if (response.status && (response.status < 200 || response.status >= 400)) {
-                                    throw new Error(`HTTP ${response.status}`);
-                                }
-                                if (headers.Range && response.status !== 206) {
-                                    throw new Error('服务器不支持 HLS 范围分片请求');
-                                }
-                                const buffer = await toArrayBuffer(response.response);
-                                finish(resolve, buffer);
-                            } catch (error) {
-                                finish(reject, error);
-                            }
-                        },
-                        onerror: () => finish(reject, new Error('网络请求失败')),
-                        ontimeout: () => finish(reject, new Error('分片请求超时')),
-                        onabort: () => finish(reject, createAbortError())
-                    });
-                } catch (error) {
-                    finish(reject, error);
-                }
-            }).catch((error) => {
-                if (isAbortError(error)) throw error;
-                console.debug('[视频嗅探] GM 请求失败，尝试 fetch 回退', url, error.message);
-                return fetchFallback();
-            });
-        }
-
-        return fetchFallback();
     }
 
     async function toArrayBuffer(value) {
@@ -2586,71 +2315,23 @@
         throw new Error('无法读取分片二进制数据');
     }
 
-    async function getOpfsWritable(outputName, signal) {
-        try {
-            if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return null;
-            const root = await navigator.storage.getDirectory();
-            const handle = await root.getFileHandle(outputName, { create: true });
-            const writable = await handle.createWritable();
-            if (signal) {
-                signal.addEventListener('abort', () => {
-                    try { writable.abort(); } catch (_) {}
-                }, { once: true });
-            }
-            return { handle, writable };
-        } catch (e) {
-            console.debug('[视频嗅探] OPFS 不可用', e);
-            return null;
-        }
-    }
-
     function unwrapImageSegment(buffer) {
-        if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 12) return buffer;
+        if (buffer.byteLength < 188) return buffer;
         const bytes = new Uint8Array(buffer);
         const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47;
         const isGif = bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38;
         const isJpg = bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF;
         const isBmp = bytes[0] === 0x42 && bytes[1] === 0x4D;
-        if (!isPng && !isGif && !isJpg && !isBmp) {
-            // 非图片伪装，检查是否为直接的 TS（0x47 开头）
-            if (bytes[0] === 0x47) return buffer;
-            // 兜底：查找首个 TS 包对齐的 0x47
-            for (let i = 0; i < bytes.length - 188; i++) {
-                if (bytes[i] === 0x47 && bytes[i + 188] === 0x47) return buffer.slice(i);
-            }
-            return buffer;
-        }
-        if (isPng) {
-            for (let i = 8; i < bytes.length - 12; i++) {
-                if (bytes[i] === 0x49 && bytes[i + 1] === 0x45 && bytes[i + 2] === 0x4E && bytes[i + 3] === 0x44) {
-                    const tsStart = i + 8;
-                    if (tsStart < bytes.length && bytes[tsStart] === 0x47) {
-                        if (tsStart + 188 < bytes.length && bytes[tsStart + 188] === 0x47) return buffer.slice(tsStart);
-                        return buffer.slice(tsStart);
-                    }
-                }
-            }
-        }
-        if (isGif) {
-            // GIF 尾部为 0x3B，视频数据紧跟其后
-            for (let i = bytes.length - 1; i >= 0; i--) {
-                if (bytes[i] === 0x3B) {
-                    const tsStart = i + 1;
-                    if (tsStart < bytes.length && bytes[tsStart] === 0x47) {
-                        if (tsStart + 188 < bytes.length && bytes[tsStart + 188] === 0x47) return buffer.slice(tsStart);
-                        return buffer.slice(tsStart);
-                    }
-                    break;
-                }
-            }
-        }
-        // 通用兜底：查找首个 TS 包对齐的 0x47（适用于 PNG/GIF/JPG 伪装）
-        for (let i = 0; i < bytes.length - 188; i++) {
-            if (bytes[i] === 0x47 && bytes[i + 188] === 0x47) return buffer.slice(i);
-        }
-        // 次级兜底：查找首个 0x47
-        for (let i = 0; i < bytes.length; i++) {
-            if (bytes[i] === 0x47) return buffer.slice(i);
+        // Never scan arbitrary fMP4 payloads for coincidental TS sync bytes.
+        if (!isPng && !isGif && !isJpg && !isBmp) return buffer;
+        for (let i = 4; i <= bytes.length - 188; i++) {
+            if (bytes[i] !== 0x47 || (bytes.length - i) % 188 !== 0) continue;
+            if (i + 188 < bytes.length && bytes[i + 188] !== 0x47) continue;
+            if (i + 376 < bytes.length && bytes[i + 376] !== 0x47) continue;
+            if (i + 188 === bytes.length && !((isGif && bytes[i - 1] === 0x3b) ||
+                (isPng && bytes[i - 8] === 0x49 && bytes[i - 7] === 0x45 &&
+                    bytes[i - 6] === 0x4e && bytes[i - 5] === 0x44))) continue;
+            return buffer.slice(i);
         }
         return buffer;
     }
@@ -2658,6 +2339,7 @@
     function parseAesIv(ivString, seq) {
         if (ivString) {
             let hex = String(ivString).trim().replace(/^0x/i, '');
+            if (!/^[0-9a-f]{1,32}$/i.test(hex)) throw new RangeError('无效的 AES IV');
             if (hex.length % 2 === 1) hex = '0' + hex;
             hex = hex.padStart(32, '0').slice(-32);
             const bytes = new Uint8Array(16);
@@ -2672,35 +2354,19 @@
         return bytes;
     }
 
-    async function fetchAesKey(keyUri, referrer, signal) {
-        if (hlsAesKeyCache.has(keyUri)) return hlsAesKeyCache.get(keyUri);
-        const headers = {};
-        if (referrer) headers.Referer = referrer;
-        const buffer = await requestBinary(keyUri, headers, referrer, signal);
-        if (buffer.byteLength !== 16 && buffer.byteLength !== 24 && buffer.byteLength !== 32) {
-            console.debug('[视频嗅探] AES 密钥长度异常', keyUri, buffer.byteLength);
-        }
-        const keyBytes = buffer.slice(0, 16);
-        hlsAesKeyCache.set(keyUri, keyBytes);
-        // 简单的 LRU 清理
-        if (hlsAesKeyCache.size > 20) hlsAesKeyCache.delete(hlsAesKeyCache.keys().next().value);
-        return keyBytes;
-    }
-
-    async function decryptAes128Segment(buffer, keyUri, ivString, seq, referrer, signal) {
-        if (typeof crypto === 'undefined' || !crypto.subtle || typeof crypto.subtle.importKey !== 'function') {
-            throw new Error('当前环境不支持 AES 解密，请使用 FFmpeg');
-        }
-        const keyBytes = await fetchAesKey(keyUri, referrer, signal);
-        const ivBytes = parseAesIv(ivString, seq);
-        const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
-        try {
-            const decrypted = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivBytes }, key, buffer);
-            return decrypted;
-        } catch (error) {
-            console.debug('[视频嗅探] AES 解密失败', error);
-            throw new Error('分片解密失败，请尝试复制 FFmpeg 命令');
-        }
+    function fetchAesKey(uri, keys, signal) {
+        if (keys.has(uri)) return keys.get(uri);
+        if (!globalThis.crypto?.subtle) throw new Error('当前环境不支持 AES 解密');
+        const pending = requestMedia(uri, '', signal).then(buffer => {
+            if (buffer.byteLength !== 16) throw new RangeError('AES-128 密钥必须为 16 字节');
+            return crypto.subtle.importKey('raw', buffer, 'AES-CBC', false, ['decrypt']);
+        }).catch(error => {
+            if (keys.get(uri) === pending) keys.delete(uri);
+            throw error;
+        });
+        keys.set(uri, pending);
+        if (keys.size > 20) keys.delete(keys.keys().next().value);
+        return pending;
     }
 
     function waitWithSignal(milliseconds, signal) {
@@ -2757,11 +2423,12 @@
         // 仅对非 blob 的真实 http/https 直链使用 GM_download
         if (typeof GM_download === 'function' && /^https?:\/\//i.test(item.url)) {
             try {
+                const ref = safeReferrer(item);
                 const options = {
                     url: item.url,
                     name: displayFilename(item),
                     saveAs: true,
-                    headers: item.referrer ? { Referer: item.referrer } : undefined,
+                    headers: ref ? { Referer: ref } : undefined,
                     onload: () => showToast('下载已完成'),
                     onerror: (error) => {
                         showToast(`下载失败：${cleanShortText(error?.error || error?.details || '请尝试打开资源', 100)}`);
@@ -2808,13 +2475,8 @@
         const playUrl = overrideUrl || item.readyDownloadUrl || item.url;
         if (!playUrl) return;
 
-        let playerDialog = ui.shadow.querySelector('.vrd-player-dialog');
-        if (playerDialog) {
-            playerDialog.querySelector('video')?.pause();
-            playerDialog.remove();
-        }
-
-        playerDialog = createElement('dialog', 'vrd-player-dialog');
+        ui.closePlayer?.();
+        const playerDialog = createElement('dialog', 'vrd-player-dialog');
         playerDialog.setAttribute('aria-label', '视频在线播放');
 
         const panel = createElement('div', 'vrd-player-panel');
@@ -2823,16 +2485,18 @@
         const closeBtn = createElement('button', 'vrd-icon-button', '×');
         closeBtn.type = 'button';
         closeBtn.setAttribute('aria-label', '关闭播放器');
-        closeBtn.addEventListener('click', () => {
-            playerDialog.querySelector('video')?.pause();
-            if (typeof playerDialog.close === 'function') playerDialog.close();
-            playerDialog.remove();
-        });
         header.append(title, closeBtn);
 
         const wrap = createElement('div', 'vrd-player-wrap');
         const video = document.createElement('video');
         video.className = 'vrd-player-video';
+        const fitVideo = () => {
+            if (video.videoWidth && video.videoHeight) {
+                playerDialog.style.setProperty('--vrd-ratio', String(video.videoWidth / video.videoHeight));
+            }
+        };
+        video.addEventListener('loadedmetadata', fitVideo);
+        video.addEventListener('resize', fitVideo);
         video.controls = true;
         video.autoplay = true;
         video.playsInline = true;
@@ -2840,10 +2504,11 @@
         video.setAttribute('x5-playsinline', 'true');
         video.setAttribute('x5-video-player-type', 'h5');
 
-        const isM3u8 = /\.m3u8(?:$|[?#])/i.test(playUrl);
+        const isM3u8 = item.kind === 'hls' && playUrl === item.url;
+        let hls;
         const HlsClass = (typeof unsafeWindow !== 'undefined' && unsafeWindow.Hls) || window.Hls;
         if (isM3u8 && !video.canPlayType('application/vnd.apple.mpegurl') && HlsClass && HlsClass.isSupported && HlsClass.isSupported()) {
-            const hls = new HlsClass();
+            hls = new HlsClass();
             hls.loadSource(playUrl);
             hls.attachMedia(video);
             if (HlsClass.Events?.MANIFEST_PARSED) {
@@ -2852,11 +2517,9 @@
             if (HlsClass.Events?.ERROR) {
                 hls.on(HlsClass.Events.ERROR, (_event, data) => {
                     if (!data?.fatal) return;
-                    console.debug('[视频嗅探] Hls.js 播放失败', data);
                     showToast('在线播放失败，请尝试打开原链接或使用 1DM');
                 });
             }
-            playerDialog.addEventListener('close', () => hls.destroy());
         } else {
             video.src = playUrl;
             video.play().catch(() => {});
@@ -2867,10 +2530,19 @@
         playerDialog.append(panel);
         installDialogLightDismiss(playerDialog);
 
-        playerDialog.addEventListener('close', () => {
+        const closePlayer = () => {
+            if (ui.closePlayer !== closePlayer) return;
+            ui.closePlayer = null;
+            hls?.destroy();
             video.pause();
+            video.removeAttribute('src');
+            video.load();
+            playerDialog.close?.();
             playerDialog.remove();
-        });
+        };
+        ui.closePlayer = closePlayer;
+        closeBtn.addEventListener('click', closePlayer);
+        playerDialog.addEventListener('close', closePlayer);
 
         ui.shadow.append(playerDialog);
         if (typeof playerDialog.showModal === 'function') playerDialog.showModal();
@@ -2883,8 +2555,9 @@
         const url = item.url;
         
         let dmUrl = `1dm://${url.replace(/^https?:\/\//, '')}`;
-        if (item.referrer) {
-            dmUrl += (dmUrl.includes('?') ? '&' : '?') + `header_Referer=${encodeURIComponent(item.referrer)}`;
+        const ref = safeReferrer(item);
+        if (ref) {
+            dmUrl += (dmUrl.includes('?') ? '&' : '?') + `header_Referer=${encodeURIComponent(ref)}`;
         }
 
         const scheme = url.startsWith('https') ? 'https' : 'http';
@@ -2912,7 +2585,8 @@
 
     function createNm3u8Command(item) {
         const outputBase = sanitizeFilename(displayFilename(item).replace(/\.(?:m3u8|mpd)$/i, ''), 'video');
-        const referer = item.referrer ? ` --header "Referer: ${item.referrer}"` : '';
+        const ref = safeReferrer(item);
+        const referer = ref ? ` --header "Referer: ${ref}"` : '';
         return `N_m3u8DL-RE ${quoteCommandArgument(item.url)}${referer} --save-name ${quoteCommandArgument(outputBase)}`;
     }
 
@@ -2929,7 +2603,8 @@
 
     function createFfmpegCommand(item) {
         const outputBase = sanitizeFilename(displayFilename(item).replace(/\.(?:m3u8|mpd)$/i, ''), 'video');
-        const referer = item.referrer ? ` -referer ${quoteCommandArgument(item.referrer)}` : '';
+        const ref = safeReferrer(item);
+        const referer = ref ? ` -referer ${quoteCommandArgument(ref)}` : '';
         return `ffmpeg -hide_banner${referer} -i ${quoteCommandArgument(item.url)} -map 0 -c copy ${quoteCommandArgument(`${outputBase}.mp4`)}`;
     }
 

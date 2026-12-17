@@ -1,21 +1,18 @@
 # 视频资源嗅探与下载 (Video Resource Sniffer)
 
-> 拟定仓库名：**`video-resource-sniffer`**  
-> 建议完整地址：`https://github.com/heyheyhey3131/video-resource-sniffer`（请将 `heyheyhey3131` 替换为你的 GitHub 用户名，创建同名仓库后按下方推送指引操作即可）
-
 油猴脚本：在任意网页以悬浮按钮嗅探 `MP4/WebM/MOV`、`HLS(m3u8)`、`DASH(mpd)` 及内联 `JSON-LD` 中的视频资源，支持一键下载、复制链接/FFmpeg 命令、清单解析与 Via 移动端适配。
 
 ## 特性
 
 - **全链路嗅探**：`fetch`/`XHR` Hook、`PerformanceObserver`、`MutationObserver`、媒体标签与 `og:video` 元信息，覆盖 51cwc/4kvms/imoviebot 等站点
-- **HLS 增强**：主清单→变体/音轨自动展开、`EXT-X-MAP/BYTERANGE`、AES-128 (`IV` 缺省时以 `seq` 大端) 经 `WebCrypto` 解密、PNG/GIF/JPG 伪装剥离（`IEND/3B` 后首个 `0x47` 且 `+188` 仍 `0x47`）、`VOD` 无 `ENDLIST` 误判为直播的修复
+- **HLS 增强**：主清单展开变体、音轨和 I 帧列表，展示实际声明的分辨率、编码和带宽，用户选择具体画质。支持 `EXT-X-MAP/BYTERANGE`、WebCrypto AES-128、PNG/GIF/JPG 等图片包裹的 TS、无 `ENDLIST` 但声明 `VOD` 的清单。独立音轨不会自动混入视频。
 - **DASH 增强**：`BaseURL` 非目录过滤、`Representation` 带宽/分辨率聚合
 - **下载与播放**：
-  - **Via/移动端 0.0B 根治**：彻底解决 Via 原生下载器接管 `blob:` 协议导致的 0.0B 空任务与卡 0 问题；
-  - **内置在线播放**：合并后或直链媒体支持一键在页面悬浮播放器中秒开预览，零缓冲、全进度拖动；
+  - **Via/移动端**：识别到 Via 等浏览器时不自动提交合并的 Blob。手动保存优先系统分享，若下载器仍显示 0 B 可用外部下载。支持情况取决于 WebView 和脚本管理器；
+  - **内置在线播放**：按视频显示宽高比预览，HLS 使用浏览器原生能力或页面已有的 Hls.js；
   - **外部下载器唤起**：一键调用 1DM、ADM 及 Android 系统播放器 Intent；
   - **多协议命令复制**：支持一键复制 `FFmpeg`、`N_m3u8DL-RE` 下载命令及原始媒体直链。
-- **交互**：可拖拽四档吸附（`left-offset/left-edge/right-offset/right-edge`）、全屏弹窗、`清空` 后 `重扫` 秒级恢复（`hlsManifestCache` 50条 LRU + 4s 轮询 `requestManifest`）
+- **交互**：可拖拽四档吸附、全屏弹窗、清空和重扫。同一页面可在 2 分钟内重用 VOD 清单（最多 50 条、合计 8 Mi 字符，不跨任务缓存密钥）。直播不进入恢复缓存。
 - **分类优化**：`febspot.com` 的 `preview_720p.mp4.jpg` 等 `IMAGE_EXTENSIONS` 误判为 `视频` 已修复，现显示 `图片` 且排序置底（`video/audio > 可下载HLS > HLS > DASH > 图片`）
 
 ## 安装
@@ -40,11 +37,55 @@ Via 开启自动更新后无需手动操作；Tampermonkey 默认检查间隔为
 
 - 悬浮按钮显示数量徽标，点击打开面板
 - `下载视频`（可解密 HLS）/ `保存视频` / `在线播放` / `外部下载` / `复制 FFmpeg` / `复制 N_m3u8DL` / `解析清单` / `打开` / `复制链接`
-- 失败时查看 `downloadMessage`，`DRM/SAMPLE-AES` 提示改用 FFmpeg
+- 无法解析时查看错误信息；不支持 DRM、SAMPLE-AES 或非 identity 密钥格式，不提供绕过保护的功能。
+
+## X 视频窄黑边实测
+
+2026-12-17 检查状态 `2133097063000805634`。原分享链接经 curl 返回 HTTP 200，HTML 126,489 字节；去掉分享参数也获取过完整 HTML。两版脚本从内联内容提取到同一条 `video.twimg.com/tweet_video/HZpIdxJakAEpOzg.mp4`。公开元数据为 GIF 类型、单个 `video/mp4`，未发现 HLS 主清单或多档变体。无登录 Edge 访问 X 曾返回 403，curl 也曾收到不含媒体的短页面。以下验证区分页面解析、实际下载和预览，不依赖登录状态。
+
+- **下载字节**：curl 直取 CDN、Edge 159 打开同源 CDN 视频文档后用旧版和新版的下载按钮实际保存（原生 `<a download>`，不是 GM_download），三份均为 57,719 字节，SHA-256 `b5830ab543b62d331f845d24c95b217fa057f1a1cc99a96feccbdd730a21c6a4`。此路径不涉及 HLS、拼接、AES、图片壳或转码。
+- **FFmpeg/ffprobe 9.0.2**：MP4 `iso5`，仅一个 H.264 Main L1.2 `avc1.4d400c` 视频流，逐行 `yuv420p`，258×240，SAR 1:1，DAR 43:40，无旋转标记或显示矩阵。4.13 秒、62 帧，标称 15 fps，平均 6200/413 fps，流码率 108,276 bit/s，容器 111,804 bit/s。
+- **编码对齐**：`trace_headers` 显示 17×15 个宏块即 272×240，SPS `frame_crop_left/right/top/bottom_offset = 0/7/0/0`。逐行 4:2:0 水平单位为 2 像素，解码器已排除右侧 14 像素。它不是左右各 7 像素的可见黑边。不要再次裁去 14 像素，也不要强制改为 16:9。
+- **实际画面**：逐帧提取 Y 平面，最左/右列平均亮度 97.45/89.88；Y≤24 的像素占 2.92%/6.08%。按一列至少 98% 像素为暗判定，两边均为 0/62 帧。`cropdetect=limit=24:round=2:reset=1` 从第 3 帧起的 60 次结果均为 `258:240:0:0`。
+- **内置预览**：在普通 HTML 中播放真实 CDN 文件。旧版黑色容器铺满弹窗，而视频受 `75dvh` 和 `object-fit: contain` 限制。900×1060 视口下内容宽 854.625、容器宽 858，每侧空隙 1.6875 CSS px；900×900 时为 66.1875 px。新版响应 `loadedmetadata`/`resize`，用 `videoWidth/videoHeight` 限制弹窗宽度，两种视口空隙均为 0；另测 390×844、844×390 均不足 0.01 px。数值由布局尺寸计算，未对视频做缩放填满或裁切。
+
+若外部播放器仍显示黑边，先用 `Get-FileHash .\video.mp4` 比对同一版本文件，再用 `ffplay -x 516 -y 480 video.mp4` 或原始比例窗口对照。哈希相同则文件没有新增像素；外部播放器的窗口比例、硬件解码和缩放需在设备上另测。`-c copy` 只复制压缩流，不能删除帧内像素，也不能改变播放器布局。此样本没有可裁黑列，不建议重编码。其他文件先逐帧验证，不能套用本样本的 SPS 偏移。
+
+## 请求与下载策略
+
+- 原生 Fetch 的 `Origin`、`Cookie`、`Referer` 是浏览器控制的请求头，脚本设值通常会被忽略或拒绝，不能据此断言必有预检。特权 GM 请求行为不同，手工复制页面 Cookie 或带查询参数的 Referrer 可能泄漏。新版清单、分片及密钥请求不读取 `document.cookie`，不注入这三个头。GM 跨源使用 `anonymous`，原生 Fetch 用 `same-origin`，不轮询多组凭据。跨源直链和导出命令最多传递当前页来源，不带页面查询参数。
+- 原生跨源读取仍受 CORS 限制；现代浏览器单一合法 `Range` 通常可免预检，旧 WebView 可能不同。回退保留范围并检查 206、可见的 Content-Range 和实际长度。只接受跨站登录态或特殊防盗链头的站点可能失败，优先使用站点提供的授权下载。
+- 嗅探使用原始 Fetch、XHR、增量 DOM 和 Resource Timing，只有 PerformanceObserver 不可用时才在前台轮询。重扫可重新读取内联配置并补拉未解析清单。解析收到的新清单时按最终地址解析相对 URL。
+- HLS 采用最多 4 个在途分片的有序窗口，任务内共享 AES 密钥导入 Promise。缺片直接失败，不把不完整的文件报告为成功。优先文件选择器，再尝试 OPFS，最后内存合并（512 MiB 上限）。OPFS 是临时文件，不等于已导出；保存后再移除条目或清空。浏览器被强制结束时无法保证清理。
+
+## 验证
+
+Node 24，在仓库根目录运行。离线测试无需安装依赖；基准和旧版浏览器对比需要 Git 提交 `7b29773`。可选网络验证需要 curl、FFmpeg/ffprobe、可由 Node 加载的 `puppeteer-core` 及 Edge（其他 Chromium 可设 `BROWSER` 指向可执行文件）。测试不读取现有浏览器配置，媒体和报告仅保存在被忽略的 `tests/.local/`。
+
+```powershell
+node --check 视频资源嗅探下载.user.js
+node --test tests/sniffer.test.cjs
+node tests/bench.cjs
+node tests/edge.cjs --baseline
+node tests/edge.cjs
+node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
+```
+
+`media.cjs` 可不带参数单独检查公开源；若页面受限会提示跳过页面检查，仍验证固定 CDN 样本。它还会将源 MP4 无损转封装为本地 MPEG-TS 和 fMP4 HLS，交给脚本合并，对比解码后的所有 YUV 帧；这些不是 X 的实际变体。`edge.cjs` 只为测试将 Shadow DOM 改为开放，另用拦截的跨源测试响应检查 DOM、XHR 重用、DASH 和 HLS。Via 行为与 OPFS 错误路径有模拟测试，未连接 Android 真机。
+
+本机 Node 24.13.0 微基准，每组预热后取 7 轮中位数（毫秒）。相同字符串的清单命中缓存、非图片二进制提前返回，不能据此推算真实网络下载倍速。
+
+| 批次 | 1.2.4 | 1.2.5 |
+| --- | ---: | ---: |
+| 832,001 字节非媒体 JSON ×10 | 67.675 | 3.791 |
+| 重复 1,000 段清单 ×20 | 85.439 | 0.008 |
+| 1 MiB 非图片二进制 ×50 | 395.004 | 0.016 |
+| 同一 DOM 视频 URL ×3,000 | 56.079 | 18.299 |
 
 ## 版本
 
-- `1.2.4` - 对齐 APK `be/w.smali:1255 F()` 与 `M/u.smali:6932 m3u8Content` 嗅探链路：清单/分片请求显式透传 `Referer/Origin/Cookie`（`CookieManager.getCookie`），按 `Content-Type` `charset=` 精确解码（对齐 `be/w.smali:1551-1878`），修复 51cwc/4kvms 鉴权与乱码清单
+- `1.2.5` - 原比例预览、请求凭据隔离、响应和清单去重、有序并发合并、AES 导入复用、严格范围校验与 OPFS 清理。
+- `1.2.4` - 引入清单 charset 解码及显式请求头透传（透传策略已由 1.2.5 替换）。
 - `1.2.3` - 同步优化 HLS 变体展开与 DRM 提示
 - `1.2.1` - 增强 Via 浏览器与移动端交互体验：将「▶ 在线播放」与「1DM 外部下载」提升为第一优先级推荐；针对 Via 弹出 0.0B 提供清晰引导；集成 Hls.js 直流预览
 - `1.2.0` - 修复 Via 浏览器“保存视频”弹出 0.0B 且进度卡 0 问题；新增内置“在线播放”弹窗；新增 1DM/ADM 外部下载器调用与 N_m3u8DL-RE 命令复制
@@ -54,4 +95,3 @@ Via 开启自动更新后无需手动操作；Tampermonkey 默认检查间隔为
 ## 许可
 
 MIT © OpenCode
-
