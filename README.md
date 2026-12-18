@@ -82,9 +82,9 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
 
 - **识别 `X GIF`**：嗅探到 `https://video.twimg.com/tweet_video/*.mp4` 时标记 `X GIF` 徽标，提供三项独立按钮：`下载 GIF`（主按钮）、`去黑边 MP4` 与原始 `下载`（字节级保留原件）。普通 MP4 与已合并的 HLS MP4 同样提供 `去黑边 MP4`（时长 ≤20 秒的短 MP4 也提供 `下载 GIF`）。
 - **浏览器内全帧 `cropdetect` + 无偏色裁切**：纯 JS 解析 ISO BMFF（兼容标准 MP4 与 fMP4 `moof/trun`），使用 WebCodecs `VideoDecoder` 以 O(1) 帧缓冲逐帧流式扫描全部帧的原始 Y 平面（等价 `cropdetect=limit=24:round=2:reset=0`，避免移动端 MediaCodec 缓冲池阻塞）；按 PTS 增量计算 VFR/B-frame 的展示帧时长，避免沿用解码顺序的 `stts` 造成帧时序漂移。
-  - **去黑边 MP4**：若未检出固定黑边（如第 2 条 `320×320`），跳过重编码直接保存原始字节，另存为 `原名-untrimmed.mp4` 以避免覆盖本地同名文件；若检出固定黑边（如第 1 条 `320×340 → 320×338`，第 3 条 `334×320 → 332×320`），直接在原生 `I420/NV12` YUV 平面裁切（保留 `yuv420p` 与 TV 亮度范围，无 RGB 往返偏色），经 WebCodecs `VideoEncoder` 编码为 H.264 并纯 JS 封装 `+faststart` MP4（保留原始帧率/时长、SAR `1:1` 与原音轨直拷），另存为 `原名-trimmed.mp4`。
+  - **去黑边 MP4**：若未检出固定黑边（如第 2 条 `320×320`），跳过重编码直接保存原始字节，另存为 `原名-untrimmed.mp4` 以避免覆盖本地同名文件；若检出固定黑边（如第 1 条 `320×340 → 320×338`，第 3 条 `334×320 → 332×320`），直接在原生 `I420/NV12` YUV 平面裁切（保留 `yuv420p` 与 TV 亮度范围，无 RGB 往返偏色），经 WebCodecs `VideoEncoder` 编码为 H.264 并纯 JS 封装 `+faststart` MP4（保留原始帧率/时长、原始 SAR、`tkhd` 矩阵与原音轨直拷），另存为 `原名-trimmed.mp4`。
   - **下载 GIF**：先自动执行全帧去黑边，再用纯 JS 中位切分 256 色调色板 + 2×2 Bayer 轻微抖动 + 哈希表 LZW 编码为标准 `GIF89a`（`NETSCAPE2.0` 无限循环、`PAR=49`），另存为 `原名.gif`；在无 WebCodecs 的旧浏览器中自动降级为 `<video>` seek + `<canvas>` 采样。Via/移动端保存后支持系统分享（`navigator.share`）与 `保存结果` 按钮。
-- **透明与边界**：状态栏与 Toast 明确告知原/新尺寸、裁切坐标、帧数、有损重编码/256 色转码及“原件保留不变”，绝不静默覆盖原件；DRM/直播拒绝处理；MP4 输入/输出上限 64 MiB，GIF 输入上限 32 MiB、300 帧、32 Mi 像素且输出上限 64 MiB。非 1:1 SAR、旋转/变换矩阵或含编辑列表/priming 的音轨不使用浏览器内 MP4 重封装，避免改变显示比例或时间轴；超过限制或浏览器不支持 H.264 `VideoEncoder` 时，仍可使用「自动去黑边」本地 FFmpeg 命令兜底。
+- **透明与边界**：状态栏与 Toast 明确告知原/新尺寸、裁切坐标、帧数、有损重编码/256 色转码及“原件保留不变”，绝不静默覆盖原件；DRM/直播拒绝处理；MP4 输入/输出上限 64 MiB，GIF 输入上限 32 MiB、300 帧、32 Mi 像素且输出上限 64 MiB。MP4 导出会保留非 1:1 SAR 与旋转/变换矩阵；含编辑列表/priming 的音轨不使用浏览器内 MP4 重封装，避免破坏时间轴；超过限制或浏览器不支持 H.264 `VideoEncoder` 时，仍可使用「自动去黑边」本地 FFmpeg 命令兜底。
 
 #### 3. 浏览器内直下实测对比（Edge 159，`2133514538620465587`）
 
@@ -96,6 +96,10 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
 | 本脚本 v1.2.9「下载 GIF」（条目 1） | `GIF89a` `image/gif` | `320×338` (`1:1` / `160:169`) | `73` 帧 / `4.87s` | `320:338:0:0` | 顶行 `42.76`（`0/73` 暗帧） |
 | 本脚本 v1.2.9「去黑边 MP4」（条目 2） | MP4 原件字节直出 | `320×320` (`1:1` / `1:1`) | `69` 帧 / `4.59s` | `320:320:0:0` | 字节与源站完全一致 |
 | 本脚本 v1.2.9「去黑边 MP4」（条目 3） | MP4 `h264` `yuv420p` | `332×320` (`1:1` / `83:80`) | `72` 帧 / `4.79s` | `332:320:0:0` | 右列 `82.86`（`0/72` 暗帧） |
+
+### X GIF 元数据兼容修复（v1.2.10）
+
+v1.2.9 对非 1:1 SAR 或非单位 `tkhd` 矩阵采取直接拒绝策略，导致部分 X GIF 点击「去黑边 MP4」时报“当前 MP4 使用非 1:1 像素宽高比或旋转/变换矩阵”。v1.2.10 改为在裁切后保留原始 `pasp` 与 `tkhd` 矩阵，不再拒绝这些资源。真实 Edge 回归分别把目标样本改为 `SAR 2:1` 和旋转矩阵，均成功导出 `320×338` MP4，且 ffprobe/解析结果确认元数据保持一致。
 
 ### 自动去黑边 · 本地 FFmpeg 兜底（v1.2.8 保留）
 
@@ -145,6 +149,7 @@ Node 24，在仓库根目录运行。单元测试无需安装依赖；基准和�
 node --check 视频资源嗅探下载.user.js
 node --test tests/sniffer.test.cjs
 node tests/tapdl-regression.cjs
+node tests/metadata-regression.cjs
 node tests/player-regression.cjs
 node tests/trim-regression.cjs
 node tests/bench.cjs
@@ -166,6 +171,7 @@ node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
 
 ## 版本
 
+- `1.2.10` - 修复部分 X GIF 因非 1:1 SAR 或 `tkhd` 旋转/变换矩阵而被「去黑边 MP4」拒绝的问题；现在导出会保留原始 `pasp` 与矩阵，新增真实 Edge 元数据回归 `tests/metadata-regression.cjs`。
 - `1.2.9` - 抓包复现并对比 TapDL 真实下载链路后，将去黑边与 X GIF 动画导出重构进脚本浏览器端：嗅探识别 `video.twimg.com/tweet_video/*.mp4` 为 `X GIF`，一键在浏览器内完成全帧 `cropdetect(limit=24, round=2)` 检测、原生 `I420/NV12` YUV 无偏色裁切 + WebCodecs H.264 `+faststart` MP4 封装（无黑边样本自动跳过重编码直出原件）及纯 JS 256 色 LZW `GIF89a` 导出（支持无 WebCodecs 降级与 Via 系统分享），始终保留原件且透明披露尺寸与有损变更；新增 TapDL 样本对比与浏览器直下回归测试 `tests/tapdl-regression.cjs`。
 - `1.2.8` - 新增可选的「自动去黑边」本地 FFmpeg 导出（提供 PowerShell 与 bash/Termux 两个安全纯本地版本），先以 `cropdetect=limit=24:round=2:reset=0` 检测再按最后一次裁切区域重编码另存 `-trimmed.mp4`，`-n` 禁止覆盖并始终保留原件；补充目标 X 样本实测与回归测试。
 - `1.2.7` - 内置播放器改为 JS 按真实 `videoWidth/videoHeight` 与可用视口像素直接计算尺寸，移除 `--vrd-ratio`/`dvh`/`calc(var())` 布局依赖，修复旧 WebView 横向黑边、长标题撑宽与横屏底部裁切；新增「原始比例 / 填充画面」预览切换并补充旧 WebView 像素回归测试。

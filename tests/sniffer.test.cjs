@@ -610,14 +610,29 @@ test('presentation timing follows PTS deltas for VFR and B-frame reordering', ()
     );
 });
 
-test('browser MP4 export rejects unsupported SAR, transforms and audio edit lists', () => {
+test('MP4 export preserves SAR/transforms and only rejects unsupported audio edit lists', () => {
     const a = load();
     const identity = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+    const rotation = [0, 0x10000, 0, 0, 0, 0x10000, 0, 0, 0];
     assert.doesNotThrow(() => a.assertSupportedVideoMetadata({ sarWidth: 1, sarHeight: 1, matrix: identity }));
     assert.throws(() => a.assertSupportedVideoMetadata({ sarWidth: 2, sarHeight: 1, matrix: identity }), /非 1:1/);
-    assert.throws(() => a.assertSupportedVideoMetadata({ sarWidth: 1, sarHeight: 1, matrix: [0, 0x10000, 0, 0, 0, 0x10000, 0, 0, 0] }), /旋转/);
+    assert.throws(() => a.assertSupportedVideoMetadata({ sarWidth: 1, sarHeight: 1, matrix: rotation }), /旋转/);
+    assert.doesNotThrow(() => a.assertSupportedVideoMetadata(
+        { sarWidth: 2, sarHeight: 1, matrix: rotation }, null, { allowTransform: true }
+    ));
     assert.throws(() => a.assertSupportedVideoMetadata(
         { sarWidth: 1, sarHeight: 1, matrix: identity },
         { hasEditList: true }
     ), /priming/);
+
+    const fakeAvcC = Uint8Array.from([1, 0x4d, 0x40, 0x15, 0xff, 0xe1, 0, 4, 0x67, 0x4d, 0x40, 0x15, 1, 0, 2, 0x68, 0xee]);
+    const muxed = a.buildMp4Mux({
+        width: 320, height: 338, timescale: 100, avcC: fakeAvcC,
+        sarWidth: 2, sarHeight: 1, trackMatrix: rotation,
+        videoChunks: [{ data: Uint8Array.from([0, 0, 0, 2, 0x65, 0x88]), durationTicks: 7, isKey: true }]
+    });
+    const track = a.parseMp4Tracks(muxed).tracks[0];
+    assert.equal(track.sarWidth, 2);
+    assert.equal(track.sarHeight, 1);
+    assert.deepEqual(Array.from(track.matrix), rotation);
 });

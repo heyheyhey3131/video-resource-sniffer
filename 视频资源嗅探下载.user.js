@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.9
+// @version      1.2.10
 // @description  嗅探并下载视频，支持浏览器内直接去黑边导出 MP4 与 X GIF 动画导出（免外部命令，保留原件）、原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
@@ -3381,9 +3381,9 @@
         return matrix.length === identity.length && matrix.every((value, index) => value === identity[index]);
     }
 
-    function assertSupportedVideoMetadata(vTrack, aTrack = null) {
-        if (vTrack.sarWidth !== 1 || vTrack.sarHeight !== 1 || !isIdentityTrackMatrix(vTrack.matrix)) {
-            throw new Error('当前 MP4 使用非 1:1 像素宽高比或旋转/变换矩阵，请改用本地 FFmpeg 命令');
+    function assertSupportedVideoMetadata(vTrack, aTrack = null, { allowTransform = false } = {}) {
+        if (!allowTransform && (vTrack.sarWidth !== 1 || vTrack.sarHeight !== 1 || !isIdentityTrackMatrix(vTrack.matrix))) {
+            throw new Error('当前 MP4 使用非 1:1 像素宽高比或旋转/变换矩阵');
         }
         if (aTrack?.hasEditList) {
             throw new Error('当前 MP4 音轨含编辑列表或 priming，请改用本地 FFmpeg 命令以保留时间轴');
@@ -3632,7 +3632,10 @@
         return makeMp4Box(type, vf, ...parts);
     }
 
-    function buildMp4Mux({ width, height, timescale, videoChunks, avcC, audioTrack = null }) {
+    function buildMp4Mux({
+        width, height, timescale, videoChunks, avcC, audioTrack = null,
+        sarWidth = 1, sarHeight = 1, trackMatrix = null
+    }) {
         if (!videoChunks?.length) throw new Error('无有效视频帧可封装');
         if (!avcC || avcC.length < 7) throw new Error('缺少 H.264 avcC 配置');
 
@@ -3687,6 +3690,11 @@
             mp4U32(0), mp4U32(0x00010000), mp4U32(0),
             mp4U32(0), mp4U32(0), mp4U32(0x40000000)
         ]);
+        const videoMatrix = Array.isArray(trackMatrix) && trackMatrix.length === 9
+            ? concatUint8Arrays(trackMatrix.map(value => mp4U32(value)))
+            : identityMatrix;
+        const safeSarWidth = Number.isInteger(sarWidth) && sarWidth > 0 ? sarWidth : 1;
+        const safeSarHeight = Number.isInteger(sarHeight) && sarHeight > 0 ? sarHeight : 1;
         const dinf = makeMp4Box('dinf', makeMp4FullBox('dref', 0, 0, mp4U32(1), makeMp4FullBox('url ', 0, 1)));
 
         const avc1Head = new Uint8Array(78);
@@ -3699,14 +3707,14 @@
         avc1View.setUint16(40, 1, false);
         avc1View.setUint16(74, 0x0018, false);
         avc1View.setInt16(76, -1, false);
-        const avc1 = makeMp4Box('avc1', avc1Head, makeMp4Box('avcC', avcC), makeMp4Box('pasp', mp4U32(1), mp4U32(1)));
+        const avc1 = makeMp4Box('avc1', avc1Head, makeMp4Box('avcC', avcC), makeMp4Box('pasp', mp4U32(safeSarWidth), mp4U32(safeSarHeight)));
         const videoStsd = makeMp4FullBox('stsd', 0, 0, mp4U32(1), avc1);
 
         function buildVideoTrak(mdatVideoOffset) {
             const tkhd = makeMp4FullBox('tkhd', 0, 3,
                 mp4U32(0), mp4U32(0), mp4U32(1), mp4U32(0), mp4U32(videoMovieDuration),
                 new Uint8Array(8), mp4U16(0), mp4U16(0), mp4U16(0), mp4U16(0),
-                identityMatrix, mp4U32(width << 16), mp4U32(height << 16)
+                videoMatrix, mp4U32(width << 16), mp4U32(height << 16)
             );
             const mdhd = makeMp4FullBox('mdhd', 0, 0, mp4U32(0), mp4U32(0), mp4U32(timescale), mp4U32(totalVideoTicks), mp4U16(0x55c4), mp4U16(0));
             const hdlr = makeMp4FullBox('hdlr', 0, 0, mp4U32(0), asciiBytes('vide'), new Uint8Array(12), asciiBytes('VideoHandler\0'));
@@ -4082,7 +4090,7 @@
         if (!vTrack || !vTrack.samples.length || !vTrack.codec || !vTrack.description) {
             throw new Error('当前 MP4 轨道不是可浏览器重编码的 H.264 视频，请改用本地 FFmpeg 命令');
         }
-        assertSupportedVideoMetadata(vTrack, aTrack);
+        assertSupportedVideoMetadata(vTrack, aTrack, { allowTransform: true });
 
         const timescale = vTrack.timescale || 1000;
         const presentationSamples = createPresentationSamples(vTrack);
@@ -4100,10 +4108,6 @@
             if (!detector) {
                 origW = frame.codedWidth || frame.displayWidth || vTrack.width;
                 origH = frame.codedHeight || frame.displayHeight || vTrack.height;
-                if ((frame.displayWidth && frame.displayWidth !== origW)
-                    || (frame.displayHeight && frame.displayHeight !== origH)) {
-                    throw new Error('当前 MP4 使用非 1:1 像素宽高比，请改用本地 FFmpeg 命令');
-                }
                 detector = createCropDetector(origW, origH, 24, 2);
             }
             if (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A') {
@@ -4213,7 +4217,10 @@
             timescale,
             videoChunks: chunks,
             avcC,
-            audioTrack: aTrack
+            audioTrack: aTrack,
+            sarWidth: vTrack.sarWidth,
+            sarHeight: vTrack.sarHeight,
+            trackMatrix: vTrack.matrix
         });
         return {
             bytes: mp4Bytes,
