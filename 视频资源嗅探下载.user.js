@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.8
-// @description  嗅探并下载视频，支持原比例/填充预览、可选本地去黑边/外部播放器适配导出与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
+// @version      1.2.9
+// @description  嗅探并下载视频，支持浏览器内直接去黑边导出 MP4 与 X GIF 动画导出（免外部命令，保留原件）、原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
 // @homepage     https://github.com/heyheyhey3131/video-resource-sniffer
@@ -32,6 +32,14 @@
     const MAX_SCAN_BYTES = 2 * 1024 * 1024;
     const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
     const MAX_MEMORY_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+    const MAX_BROWSER_TRIM_BYTES = 64 * 1024 * 1024;
+    const MAX_BROWSER_GIF_BYTES = 32 * 1024 * 1024;
+    const MAX_BROWSER_GIF_FRAMES = 300;
+    const MAX_BROWSER_GIF_PIXELS = 32 * 1024 * 1024;
+    const MAX_BROWSER_GIF_OUTPUT_BYTES = 64 * 1024 * 1024;
+    const MAX_BROWSER_MP4_OUTPUT_BYTES = 64 * 1024 * 1024;
+    const MAX_MP4_SAMPLES = 1_000_000;
+    const MAX_MP4_BOXES = 100_000;
     const FAB_POSITION_KEY = 'videoResourceSnifferFabPosition';
     const IS_TOP_FRAME = window.top === window.self;
 
@@ -46,6 +54,7 @@
     const knownHlsSegmentUrls = new Set();
     const manifestRequests = new Map();
     const hlsDownloadTasks = new Map();
+    const mediaExportTasks = new Map();
     const hlsManifestCache = new Map();
     let cachedChars = 0;
     let ui = null;
@@ -140,6 +149,7 @@
             encrypted: item.encrypted,
             drm: item.drm,
             live: item.live,
+            twitterGif: Boolean(item.twitterGif),
             hlsAesMethod: item.hlsAesMethod,
             hlsMediaSequence: item.hlsMediaSequence
         };
@@ -230,13 +240,26 @@
         }
     }
 
+    function isTwitterAnimatedGifUrl(url) {
+        try {
+            const parsed = new URL(url);
+            return parsed.hostname.toLowerCase() === 'video.twimg.com'
+                && /^\/tweet_video\/[^/?#]+\.mp4$/i.test(parsed.pathname);
+        } catch (_) {
+            return false;
+        }
+    }
+
     function removeResource(item) {
         if (resources.get(item.url) !== item) return;
         manifestRequests.get(item.url)?.controller.abort();
         manifestRequests.delete(item.url);
         hlsDownloadTasks.get(item.url)?.abort();
         hlsDownloadTasks.delete(item.url);
+        mediaExportTasks.get(item.url)?.abort();
+        mediaExportTasks.delete(item.url);
         releasePreparedDownload(item);
+        releasePreparedProcessedDownload(item);
         resources.delete(item.url);
         const parent = resources.get(item.parentUrl);
         if (parent) parent.childrenRemoved = true;
@@ -288,6 +311,7 @@
             encrypted: false,
             drm: false,
             live: false,
+            twitterGif: isTwitterAnimatedGifUrl(url),
             manifestText: '',
             hlsAesKeyUri: '',
             hlsAesMethod: '',
@@ -302,6 +326,10 @@
             readyDownloadUrl: '',
             readyDownloadName: '',
             readyDownloadBlob: null,
+            processState: '',
+            readyProcessedUrl: '',
+            readyProcessedName: '',
+            readyProcessedBlob: null,
             discoveredAt: now,
             updatedAt: now
         };
@@ -335,6 +363,10 @@
             next.live = true;
             changed = true;
         }
+        if ((raw.twitterGif || isTwitterAnimatedGifUrl(url)) && !next.twitterGif) {
+            next.twitterGif = true;
+            changed = true;
+        }
         if (raw.hlsAesMethod && !next.hlsAesMethod) {
             next.hlsAesMethod = raw.hlsAesMethod;
             changed = true;
@@ -355,7 +387,7 @@
         if (!existing && resources.size >= MAX_RESOURCES) {
             let oldest;
             for (const entry of resources.values()) {
-                if (entry.downloadState || entry.readyDownloadUrl || manifestRequests.has(entry.url)) continue;
+                if (entry.downloadState || entry.processState || entry.readyDownloadUrl || entry.readyProcessedUrl || manifestRequests.has(entry.url)) continue;
                 if (!oldest) oldest = entry;
                 if (entry.kind === 'image') { oldest = entry; break; }
             }
@@ -1190,14 +1222,17 @@
         return sameOrigin(item.url) ? ref : location.origin + '/';
     }
 
-    function gmGet(url, headers, signal, manifest) {
+    function gmGet(url, headers, signal, manifest, maxBytes = 0) {
         return new Promise((resolve, reject) => {
             let handle;
+            let settled = false;
             const abort = () => {
-                reject(createAbortError());
+                finish(reject, createAbortError());
                 try { handle?.abort(); } catch (_) {}
             };
             const finish = (fn, value) => {
+                if (settled) return;
+                settled = true;
                 signal.removeEventListener('abort', abort);
                 fn(value);
             };
@@ -1210,24 +1245,27 @@
                     onabort: () => finish(reject, createAbortError()),
                     onerror: () => finish(reject, new Error('网络请求失败')),
                     ontimeout: () => finish(reject, new Error('请求超时')),
-                    onprogress: manifest ? event => {
-                        if (event.loaded > MAX_MANIFEST_BYTES) {
-                            finish(reject, new RangeError('清单过大'));
+                    onprogress: event => {
+                        const limit = manifest ? MAX_MANIFEST_BYTES : maxBytes;
+                        if (limit > 0 && event.loaded > limit) {
+                            finish(reject, new RangeError(manifest
+                                ? '清单过大'
+                                : `媒体超过 ${Math.ceil(limit / 1024 / 1024)} MiB 浏览器内处理上限`));
                             handle?.abort();
                         }
-                    } : undefined
+                    }
                 });
             } catch (error) { finish(reject, error); }
         });
     }
 
-    async function requestMedia(url, range, signal, manifest = false) {
+    async function requestMedia(url, range, signal, manifest = false, maxBytes = 0) {
         if (signal.aborted) throw createAbortError();
         const headers = range ? { Range: range } : {};
         let gm;
         if (typeof GM_xmlhttpRequest === 'function') {
             try {
-                gm = await gmGet(url, headers, signal, manifest);
+                gm = await gmGet(url, headers, signal, manifest, maxBytes);
             } catch (error) {
                 if (signal.aborted || isAbortError(error) || error instanceof RangeError || !nativeFetch) throw error;
             }
@@ -1242,6 +1280,11 @@
             throw Object.assign(new Error(`HTTP ${status}`), { status });
         }
         const header = name => gm ? headerValue(gm.responseHeaders, name) : response.headers.get(name);
+        const declaredLength = Number(header('content-length'));
+        if (maxBytes > 0 && Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+            if (!gm) response.body?.cancel().catch(() => {});
+            throw new RangeError(`媒体超过 ${Math.ceil(maxBytes / 1024 / 1024)} MiB 浏览器内处理上限`);
+        }
         if (range) {
             const actual = header('content-range');
             if (status !== 206 || (actual && actual.split('/')[0].replace(/^bytes /i, 'bytes=') !== range)) {
@@ -1257,13 +1300,45 @@
             const body = typeof data === 'string' ? data : textDecoder(header('content-type')).decode(await toArrayBuffer(data));
             return { baseUrl, body };
         }
-        const buffer = gm ? await toArrayBuffer(gm.response) : await response.arrayBuffer();
+        const buffer = gm ? await toArrayBuffer(gm.response) : await readResponseArrayBufferLimited(response, maxBytes);
+        if (maxBytes > 0 && buffer.byteLength > maxBytes) {
+            throw new RangeError(`媒体超过 ${Math.ceil(maxBytes / 1024 / 1024)} MiB 浏览器内处理上限`);
+        }
         if (!buffer.byteLength) throw new Error('分片为空');
         if (range) {
             const [start, end] = range.slice(6).split('-').map(Number);
             if (buffer.byteLength !== end - start + 1) throw new RangeError('HLS 分片长度不匹配');
         }
         return buffer;
+    }
+
+    async function readResponseArrayBufferLimited(response, maxBytes) {
+        if (!maxBytes) return response.arrayBuffer();
+        if (!response.body?.getReader) {
+            const buffer = await response.arrayBuffer();
+            if (buffer.byteLength > maxBytes) {
+                throw new RangeError(`媒体超过 ${Math.ceil(maxBytes / 1024 / 1024)} MiB 浏览器内处理上限`);
+            }
+            return buffer;
+        }
+        const reader = response.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                total += value.byteLength;
+                if (total > maxBytes) {
+                    await reader.cancel().catch(() => {});
+                    throw new RangeError(`媒体超过 ${Math.ceil(maxBytes / 1024 / 1024)} MiB 浏览器内处理上限`);
+                }
+                chunks.push(value);
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        return concatUint8Arrays(chunks).buffer;
     }
 
     function headerValue(rawHeaders, name) {
@@ -1800,6 +1875,7 @@
         const title = createElement('h3', 'vrd-resource-title', displayFilename(item));
         const chips = createElement('div', 'vrd-chips');
         chips.append(createChip(KIND_LABELS[item.kind] || '媒体', true));
+        if (item.twitterGif) chips.append(createChip('X GIF', true));
         if (item.quality) chips.append(createChip(item.quality));
         if (item.mediaSize) chips.append(createChip(`视频 ${formatBytes(item.mediaSize)}`));
         else if (item.size) chips.append(createChip(item.kind === 'hls' || item.kind === 'dash' ? `清单 ${formatBytes(item.size)}` : formatBytes(item.size)));
@@ -1826,14 +1902,46 @@
         if (!item.drm) {
             const directResource = item.kind === 'video' || item.kind === 'audio';
             const downloadableHls = canDownloadHlsVideo(item);
-            if (directResource) {
-                const downloadButton = actionButton('下载', true);
-                downloadButton.addEventListener('click', () => downloadResource(item));
+            if (item.processState) {
+                const busyButton = actionButton(processStateLabel(item), true);
+                busyButton.disabled = true;
+                const cancelButton = actionButton('取消处理');
+                cancelButton.addEventListener('click', () => cancelMediaExport(item));
+                actions.append(busyButton, cancelButton);
+            } else if (directResource) {
+                if (item.twitterGif) {
+                    const gifButton = actionButton('下载 GIF', true);
+                    gifButton.addEventListener('click', () => { void exportProcessedMedia(item, 'gif'); });
+                    const trimMp4Button = actionButton('去黑边 MP4');
+                    trimMp4Button.addEventListener('click', () => { void exportProcessedMedia(item, 'trim-mp4'); });
+                    const downloadButton = actionButton('下载');
+                    downloadButton.addEventListener('click', () => downloadResource(item));
+                    actions.append(gifButton, trimMp4Button, downloadButton);
+                } else {
+                    const downloadButton = actionButton('下载', true);
+                    downloadButton.addEventListener('click', () => downloadResource(item));
+                    actions.append(downloadButton);
+                    if (canProcessMp4InBrowser(item)) {
+                        const trimMp4Button = actionButton('去黑边 MP4');
+                        trimMp4Button.addEventListener('click', () => { void exportProcessedMedia(item, 'trim-mp4'); });
+                        actions.append(trimMp4Button);
+                    }
+                    if (canExportGifInBrowser(item)) {
+                        const gifButton = actionButton('下载 GIF');
+                        gifButton.addEventListener('click', () => { void exportProcessedMedia(item, 'gif'); });
+                        actions.append(gifButton);
+                    }
+                }
+                if (item.readyProcessedUrl) {
+                    const saveResultButton = actionButton('保存结果');
+                    saveResultButton.addEventListener('click', () => { void saveProcessedDownload(item); });
+                    actions.append(saveResultButton);
+                }
                 const playButton = actionButton('▶ 在线播放');
                 playButton.addEventListener('click', () => openVideoPlayerModal(item, item.url));
                 const extButton = actionButton('外部下载');
                 extButton.addEventListener('click', () => openInExternalDownloader(item));
-                actions.append(downloadButton, playButton, extButton);
+                actions.append(playButton, extButton);
             } else if (item.downloadState) {
                 const progressButton = actionButton(hlsDownloadProgressLabel(item), true);
                 progressButton.disabled = true;
@@ -1846,11 +1954,22 @@
                 playButton.addEventListener('click', () => openVideoPlayerModal(item, previewUrl));
                 const saveButton = actionButton('保存视频');
                 saveButton.addEventListener('click', () => { void savePreparedVideo(item); });
+                actions.append(playButton, saveButton);
+                if (canProcessMp4InBrowser(item)) {
+                    const trimMp4Button = actionButton('去黑边 MP4');
+                    trimMp4Button.addEventListener('click', () => { void exportProcessedMedia(item, 'trim-mp4'); });
+                    actions.append(trimMp4Button);
+                }
+                if (item.readyProcessedUrl) {
+                    const saveResultButton = actionButton('保存结果');
+                    saveResultButton.addEventListener('click', () => { void saveProcessedDownload(item); });
+                    actions.append(saveResultButton);
+                }
                 const extButton = actionButton('1DM 外部下载');
                 extButton.addEventListener('click', () => openInExternalDownloader(item));
                 const rebuildButton = actionButton('重新合并');
                 rebuildButton.addEventListener('click', () => downloadHlsVideo(item));
-                actions.append(playButton, saveButton, extButton, rebuildButton);
+                actions.append(extButton, rebuildButton);
             } else if (downloadableHls) {
                 const videoButton = actionButton('下载视频', true);
                 videoButton.addEventListener('click', () => downloadHlsVideo(item));
@@ -1861,7 +1980,7 @@
                 actions.append(videoButton, playButton, extButton);
             }
 
-            if (fitInputName(item)) {
+            if (fitInputName(item) && !item.processState) {
                 const fitButton = actionButton('适配外部播放器');
                 fitButton.addEventListener('click', () => openFitDialog(item));
                 const trimButton = actionButton('自动去黑边');
@@ -2428,6 +2547,29 @@
         await new Promise((resolve) => window.setTimeout(resolve, 0));
     }
 
+    function awaitWithAbort(promise, signal) {
+        if (!signal) return promise;
+        if (signal.aborted) {
+            Promise.resolve(promise).catch(() => {});
+            return Promise.reject(createAbortError());
+        }
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (fn, value) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                fn(value);
+            };
+            const onAbort = () => finish(reject, createAbortError());
+            signal.addEventListener('abort', onAbort, { once: true });
+            Promise.resolve(promise).then(
+                value => finish(resolve, value),
+                error => finish(reject, error)
+            );
+        });
+    }
+
     function downloadResource(item) {
         if (item.drm) {
             showToast('不支持下载 DRM/受保护媒体');
@@ -2776,6 +2918,1644 @@
         anchor.remove();
     }
 
+    function releasePreparedProcessedDownload(item) {
+        if (item?.readyProcessedUrl) URL.revokeObjectURL(item.readyProcessedUrl);
+        if (!item) return;
+        item.readyProcessedUrl = '';
+        item.readyProcessedName = '';
+        item.readyProcessedBlob = null;
+    }
+
+    function processStateLabel(item) {
+        if (item.processState === 'fetching') return '读取视频中…';
+        if (item.processState === 'detecting') return '检测黑边中…';
+        if (item.processState === 'encoding-mp4') return '编码 MP4 中…';
+        if (item.processState === 'encoding-gif') return '生成 GIF 中…';
+        if (item.processState === 'cancelling') return '正在取消…';
+        return '处理中…';
+    }
+
+    function canProcessMp4InBrowser(item) {
+        if (!item || item.drm || item.live || item.downloadState || item.processState) return false;
+        if (item.kind === 'video' && extensionForItem(item) === 'mp4') return true;
+        if (item.kind === 'hls' && !item.sources.has('HLS 音轨') && !item.sources.has('HLS I-Frame')
+            && item.readyDownloadBlob && /\.mp4$/i.test(item.readyDownloadName)) return true;
+        return false;
+    }
+
+    function canExportGifInBrowser(item) {
+        if (!canProcessMp4InBrowser(item)) return false;
+        if (item.twitterGif) return true;
+        return Number.isFinite(item.duration) && item.duration > 0 && item.duration <= 20;
+    }
+
+    function processedOutputFilename(item, mode, cropped) {
+        const baseName = (item.kind === 'hls' && item.readyDownloadName ? item.readyDownloadName : displayFilename(item))
+            .replace(/\.(?:mp4|m4v|mov|m3u8|mpd)$/i, '');
+        const cleanBase = sanitizeFilename(baseName, 'video');
+        if (mode === 'gif') return `${cleanBase}.gif`;
+        return cropped ? `${cleanBase}-trimmed.mp4` : `${cleanBase}-untrimmed.mp4`;
+    }
+
+    function cancelMediaExport(item) {
+        const controller = mediaExportTasks.get(item.url);
+        if (!controller) return;
+        item.processState = 'cancelling';
+        scheduleRender(false);
+        controller.abort();
+    }
+
+    function readMp4U32(view, offset) {
+        return view.getUint32(offset, false);
+    }
+
+    function readMp4U16(view, offset) {
+        return view.getUint16(offset, false);
+    }
+
+    function readMp4Type(bytes, offset) {
+        return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+    }
+
+    function listMp4Boxes(bytes, view, start, end, budget = { remaining: MAX_MP4_BOXES }) {
+        const list = [];
+        let pos = start;
+        while (pos + 8 <= end) {
+            if (budget.remaining <= 0) throw new Error('MP4 box 数量过多');
+            budget.remaining--;
+            let size = readMp4U32(view, pos);
+            const type = readMp4Type(bytes, pos + 4);
+            let head = 8;
+            if (size === 1) {
+                if (pos + 16 > end) break;
+                size = readMp4U32(view, pos + 8) * 4294967296 + readMp4U32(view, pos + 12);
+                head = 16;
+            } else if (size === 0) {
+                size = end - pos;
+            }
+            if (size < head || pos + size > end) break;
+            list.push({ type, start: pos, dataStart: pos + head, end: pos + size, size });
+            pos += size;
+        }
+        return list;
+    }
+
+    function requireMp4Range(bytes, start, length, end, label) {
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length)
+            || start < 0 || length < 0 || start + length > end || end > bytes.length) {
+            throw new Error(`MP4 ${label} 数据不完整`);
+        }
+    }
+
+    function readMp4EntryCount(bytes, view, box, entrySize, label) {
+        requireMp4Range(bytes, box.dataStart, 8, box.end, label);
+        const count = readMp4U32(view, box.dataStart + 4);
+        if (count > MAX_MP4_SAMPLES) throw new Error(`MP4 ${label} 条目过多`);
+        requireMp4Range(bytes, box.dataStart + 8, count * entrySize, box.end, label);
+        return count;
+    }
+
+    function parseMp4Tracks(arrayBuffer, {
+        maxSamples = MAX_MP4_SAMPLES,
+        maxVideoSamples = maxSamples,
+        includeAudio = true
+    } = {}) {
+        const bytes = arrayBuffer instanceof Uint8Array
+            ? arrayBuffer
+            : new Uint8Array(arrayBuffer);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const boxBudget = { remaining: MAX_MP4_BOXES };
+        const listBoxes = (start, end) => listMp4Boxes(bytes, view, start, end, boxBudget);
+        const topBoxes = listBoxes(0, bytes.length);
+        const moov = topBoxes.find(box => box.type === 'moov');
+        if (!moov) throw new Error('未找到 MP4 元数据（moov）');
+
+        const moovChildren = listBoxes(moov.dataStart, moov.end);
+        const mvhd = moovChildren.find(box => box.type === 'mvhd');
+        let movieTimescale = 1000;
+        if (mvhd && mvhd.dataStart + 16 <= mvhd.end) {
+            const ver = bytes[mvhd.dataStart];
+            movieTimescale = ver === 1 ? readMp4U32(view, mvhd.dataStart + 20) : readMp4U32(view, mvhd.dataStart + 12);
+        }
+
+        // Parse mvex/trex defaults for fragmented MP4 support
+        const trexDefaults = new Map();
+        const mvex = moovChildren.find(box => box.type === 'mvex');
+        if (mvex) {
+            for (const trex of listBoxes(mvex.dataStart, mvex.end).filter(b => b.type === 'trex')) {
+                if (trex.dataStart + 24 <= trex.end) {
+                    const tid = readMp4U32(view, trex.dataStart + 4);
+                    trexDefaults.set(tid, {
+                        duration: readMp4U32(view, trex.dataStart + 12),
+                        size: readMp4U32(view, trex.dataStart + 16),
+                        flags: readMp4U32(view, trex.dataStart + 20)
+                    });
+                }
+            }
+        }
+
+        const tracks = [];
+        const tracksById = new Map();
+        let parsedSampleTotal = 0;
+        for (const trak of moovChildren.filter(box => box.type === 'trak')) {
+            const trakChildren = listBoxes(trak.dataStart, trak.end);
+            const tkhd = trakChildren.find(box => box.type === 'tkhd');
+            const mdia = trakChildren.find(box => box.type === 'mdia');
+            if (!mdia) continue;
+
+            const mdiaChildren = listBoxes(mdia.dataStart, mdia.end);
+            const mdhd = mdiaChildren.find(box => box.type === 'mdhd');
+            const hdlr = mdiaChildren.find(box => box.type === 'hdlr');
+            const minf = mdiaChildren.find(box => box.type === 'minf');
+            if (!mdhd || !hdlr || !minf || hdlr.dataStart + 12 > hdlr.end) continue;
+
+            const handler = readMp4Type(bytes, hdlr.dataStart + 8);
+            const mdhdVer = bytes[mdhd.dataStart];
+            const timescale = mdhdVer === 1 ? readMp4U32(view, mdhd.dataStart + 20) : readMp4U32(view, mdhd.dataStart + 12);
+            const duration = mdhdVer === 1
+                ? (readMp4U32(view, mdhd.dataStart + 24) * 4294967296 + readMp4U32(view, mdhd.dataStart + 28))
+                : readMp4U32(view, mdhd.dataStart + 16);
+
+            let trackId = tracks.length + 1;
+            let matrix = null;
+            if (tkhd && tkhd.dataStart + 24 <= tkhd.end) {
+                const tkhdVer = bytes[tkhd.dataStart];
+                trackId = tkhdVer === 1 ? readMp4U32(view, tkhd.dataStart + 20) : readMp4U32(view, tkhd.dataStart + 12);
+                const matrixOffset = tkhd.dataStart + (tkhdVer === 1 ? 52 : 40);
+                if (matrixOffset + 36 <= tkhd.end) {
+                    matrix = Array.from({ length: 9 }, (_, i) => readMp4U32(view, matrixOffset + i * 4));
+                }
+            }
+            const edts = trakChildren.find(box => box.type === 'edts');
+            const hasEditList = Boolean(edts && listBoxes(edts.dataStart, edts.end).some(box => box.type === 'elst'));
+
+            const minfChildren = listBoxes(minf.dataStart, minf.end);
+            const stbl = minfChildren.find(box => box.type === 'stbl');
+            if (!stbl) continue;
+            const stblChildren = listBoxes(stbl.dataStart, stbl.end);
+            const stsd = stblChildren.find(box => box.type === 'stsd');
+            const stts = stblChildren.find(box => box.type === 'stts');
+            const ctts = stblChildren.find(box => box.type === 'ctts');
+            const stss = stblChildren.find(box => box.type === 'stss');
+            const stsc = stblChildren.find(box => box.type === 'stsc');
+            const stsz = stblChildren.find(box => box.type === 'stsz');
+            const stco = stblChildren.find(box => box.type === 'stco');
+            const co64 = stblChildren.find(box => box.type === 'co64');
+            if (!stsd || stsd.dataStart + 8 > stsd.end) continue;
+
+            const stsdEntries = listBoxes(stsd.dataStart + 8, stsd.end);
+            const sampleEntry = stsdEntries[0];
+            if (!sampleEntry) continue;
+
+            const sampleEntryRaw = bytes.slice(sampleEntry.start, sampleEntry.end);
+            let width = 0;
+            let height = 0;
+            let sarWidth = 1;
+            let sarHeight = 1;
+            let codec = '';
+            let description = null;
+            if (handler === 'vide' && sampleEntry.dataStart + 78 <= sampleEntry.end) {
+                width = readMp4U16(view, sampleEntry.dataStart + 24);
+                height = readMp4U16(view, sampleEntry.dataStart + 26);
+                const subBoxes = listBoxes(sampleEntry.dataStart + 78, sampleEntry.end);
+                const pasp = subBoxes.find(box => box.type === 'pasp');
+                if (pasp && pasp.dataStart + 8 <= pasp.end) {
+                    sarWidth = readMp4U32(view, pasp.dataStart) || 1;
+                    sarHeight = readMp4U32(view, pasp.dataStart + 4) || 1;
+                }
+                const avcC = subBoxes.find(box => box.type === 'avcC');
+                if (avcC && avcC.end - avcC.dataStart >= 7) {
+                    description = bytes.slice(avcC.dataStart, avcC.end);
+                    const hex = n => n.toString(16).padStart(2, '0');
+                    codec = `avc1.${hex(description[1])}${hex(description[2])}${hex(description[3])}`;
+                }
+            }
+
+            const samples = [];
+            const trackSampleLimit = handler === 'vide' ? maxVideoSamples : (includeAudio ? maxSamples : 0);
+            const parseSamples = includeAudio || handler === 'vide';
+            if (parseSamples && stsz && stts && stsc && (stco || co64)) {
+                requireMp4Range(bytes, stsz.dataStart, 12, stsz.end, 'stsz');
+                const uniformSize = readMp4U32(view, stsz.dataStart + 4);
+                const sampleCount = readMp4U32(view, stsz.dataStart + 8);
+                if (sampleCount > trackSampleLimit || parsedSampleTotal + sampleCount > maxSamples) {
+                    throw new Error('MP4 样本总数过多');
+                }
+                if (uniformSize === 0) {
+                    requireMp4Range(bytes, stsz.dataStart + 12, sampleCount * 4, stsz.end, 'stsz');
+                }
+                if (sampleCount > 0) {
+                    parsedSampleTotal += sampleCount;
+                    const sizes = new Uint32Array(sampleCount);
+                    if (uniformSize > 0) sizes.fill(uniformSize);
+                    else {
+                        for (let i = 0; i < sampleCount; i++) sizes[i] = readMp4U32(view, stsz.dataStart + 12 + i * 4);
+                    }
+
+                    const chunkOffsets = [];
+                    let chunkCount = 0;
+                    if (stco) {
+                        chunkCount = readMp4EntryCount(bytes, view, stco, 4, 'stco');
+                        if (!chunkCount || chunkCount > sampleCount) throw new Error('MP4 stco/co64 与样本数不匹配');
+                        for (let i = 0; i < chunkCount; i++) chunkOffsets.push(readMp4U32(view, stco.dataStart + 8 + i * 4));
+                    } else {
+                        chunkCount = readMp4EntryCount(bytes, view, co64, 8, 'co64');
+                        if (!chunkCount || chunkCount > sampleCount) throw new Error('MP4 stco/co64 与样本数不匹配');
+                        for (let i = 0; i < chunkCount; i++) {
+                            chunkOffsets.push(readMp4U32(view, co64.dataStart + 8 + i * 8) * 4294967296
+                                + readMp4U32(view, co64.dataStart + 12 + i * 8));
+                        }
+                    }
+
+                    const stscCount = readMp4EntryCount(bytes, view, stsc, 12, 'stsc');
+                    if (!stscCount || stscCount > chunkCount) throw new Error('MP4 stsc 条目无效');
+                    const stscEntries = [];
+                    for (let i = 0; i < stscCount; i++) {
+                        const off = stsc.dataStart + 8 + i * 12;
+                        const firstChunk = readMp4U32(view, off);
+                        const samplesPerChunk = readMp4U32(view, off + 4);
+                        if (firstChunk < 1 || firstChunk > chunkCount || samplesPerChunk < 1
+                            || (i === 0 && firstChunk !== 1)
+                            || (i > 0 && firstChunk <= stscEntries[i - 1].firstChunk)) {
+                            throw new Error('MP4 stsc 条目无效');
+                        }
+                        stscEntries.push({ firstChunk, samplesPerChunk });
+                    }
+                    const offsets = new Float64Array(sampleCount);
+                    let sampleIdx = 0;
+                    let stscIndex = 0;
+                    for (let ci = 0; ci < chunkOffsets.length && sampleIdx < sampleCount; ci++) {
+                        const chunkNum = ci + 1;
+                        while (stscIndex + 1 < stscEntries.length
+                            && stscEntries[stscIndex + 1].firstChunk <= chunkNum) stscIndex++;
+                        const spc = stscEntries[stscIndex].samplesPerChunk;
+                        let pos = chunkOffsets[ci];
+                        for (let k = 0; k < spc && sampleIdx < sampleCount; k++) {
+                            offsets[sampleIdx] = pos;
+                            pos += sizes[sampleIdx];
+                            sampleIdx++;
+                        }
+                    }
+                    if (sampleIdx !== sampleCount) throw new Error('MP4 stsc 与样本数不匹配');
+
+                    const dtsArr = new Float64Array(sampleCount);
+                    const durArr = new Uint32Array(sampleCount);
+                    const sttsCount = readMp4EntryCount(bytes, view, stts, 8, 'stts');
+                    let si = 0;
+                    let curDts = 0;
+                    for (let i = 0; i < sttsCount && si < sampleCount; i++) {
+                        const cnt = readMp4U32(view, stts.dataStart + 8 + i * 8);
+                        const delta = readMp4U32(view, stts.dataStart + 12 + i * 8);
+                        for (let k = 0; k < cnt && si < sampleCount; k++) {
+                            dtsArr[si] = curDts;
+                            durArr[si] = delta;
+                            curDts += delta;
+                            si++;
+                        }
+                    }
+                    if (si !== sampleCount) throw new Error('MP4 stts 与样本数不匹配');
+
+                    const ctsArr = new Int32Array(sampleCount);
+                    if (ctts) {
+                        requireMp4Range(bytes, ctts.dataStart, 8, ctts.end, 'ctts');
+                        const cVer = bytes[ctts.dataStart];
+                        const cCount = readMp4U32(view, ctts.dataStart + 4);
+                        if (cCount > MAX_MP4_SAMPLES) throw new Error('MP4 ctts 条目过多');
+                        requireMp4Range(bytes, ctts.dataStart + 8, cCount * 8, ctts.end, 'ctts');
+                        let csi = 0;
+                        for (let i = 0; i < cCount && csi < sampleCount; i++) {
+                            const cnt = readMp4U32(view, ctts.dataStart + 8 + i * 8);
+                            const off = cVer === 1
+                                ? view.getInt32(ctts.dataStart + 12 + i * 8, false)
+                                : readMp4U32(view, ctts.dataStart + 12 + i * 8);
+                            for (let k = 0; k < cnt && csi < sampleCount; k++) ctsArr[csi++] = off;
+                        }
+                        if (csi !== sampleCount) throw new Error('MP4 ctts 与样本数不匹配');
+                    }
+
+                    const keySet = new Set();
+                    if (stss) {
+                        const kCount = readMp4EntryCount(bytes, view, stss, 4, 'stss');
+                        if (kCount > sampleCount) throw new Error('MP4 stss 条目过多');
+                        for (let i = 0; i < kCount; i++) keySet.add(readMp4U32(view, stss.dataStart + 8 + i * 4) - 1);
+                    }
+
+                    for (let i = 0; i < sampleCount; i++) {
+                        if (offsets[i] + sizes[i] > bytes.length) continue;
+                        samples.push({
+                            offset: offsets[i],
+                            size: sizes[i],
+                            dts: dtsArr[i],
+                            pts: dtsArr[i] + ctsArr[i],
+                            duration: durArr[i],
+                            isKey: stss ? keySet.has(i) : true
+                        });
+                    }
+                }
+            }
+
+            const track = {
+                trackId, handler, timescale: timescale || 1000, duration,
+                width, height, sarWidth, sarHeight, matrix, hasEditList, codec, description,
+                sampleEntryRaw, sampleEntryType: sampleEntry.type,
+                samples, rawBytes: bytes
+            };
+            tracks.push(track);
+            tracksById.set(trackId, track);
+        }
+
+        // Parse fragmented MP4 moof/traf/trun boxes if tracks have no stbl samples
+        const trackDtsCursor = new Map();
+        for (const moof of topBoxes.filter(box => box.type === 'moof')) {
+            let previousTrafDataEnd = moof.start;
+            for (const traf of listBoxes(moof.dataStart, moof.end).filter(b => b.type === 'traf')) {
+                const trafChildren = listBoxes(traf.dataStart, traf.end);
+                const tfhd = trafChildren.find(b => b.type === 'tfhd');
+                if (!tfhd || tfhd.dataStart + 8 > tfhd.end) continue;
+                const tfFlags = (bytes[tfhd.dataStart + 1] << 16) | (bytes[tfhd.dataStart + 2] << 8) | bytes[tfhd.dataStart + 3];
+                const trackId = readMp4U32(view, tfhd.dataStart + 4);
+                const track = tracksById.get(trackId);
+                if (!track || (!includeAudio && track.handler !== 'vide')) continue;
+                const trackSampleLimit = track.handler === 'vide' ? maxVideoSamples : maxSamples;
+
+                const def = trexDefaults.get(trackId) || { duration: 0, size: 0, flags: 0 };
+                let p = tfhd.dataStart + 8;
+                let baseDataOffset = tfFlags & 0x020000 ? moof.start : previousTrafDataEnd;
+                if (tfFlags & 0x000001) {
+                    baseDataOffset = readMp4U32(view, p) * 4294967296 + readMp4U32(view, p + 4);
+                    p += 8;
+                }
+                if (tfFlags & 0x000002) p += 4; // sample_description_index
+                const defaultDuration = (tfFlags & 0x000008) ? (p += 4, readMp4U32(view, p - 4)) : def.duration;
+                const defaultSize = (tfFlags & 0x000010) ? (p += 4, readMp4U32(view, p - 4)) : def.size;
+                const defaultFlags = (tfFlags & 0x000020) ? (p += 4, readMp4U32(view, p - 4)) : def.flags;
+
+                const tfdt = trafChildren.find(b => b.type === 'tfdt');
+                let curDts = trackDtsCursor.get(trackId) || 0;
+                if (tfdt && tfdt.dataStart + 8 <= tfdt.end) {
+                    const tfdtVer = bytes[tfdt.dataStart];
+                    curDts = tfdtVer === 1
+                        ? (readMp4U32(view, tfdt.dataStart + 4) * 4294967296 + readMp4U32(view, tfdt.dataStart + 8))
+                        : readMp4U32(view, tfdt.dataStart + 4);
+                }
+
+                let dataPos = baseDataOffset;
+                for (const trun of trafChildren.filter(b => b.type === 'trun')) {
+                    requireMp4Range(bytes, trun.dataStart, 8, trun.end, 'trun');
+                    const trVer = bytes[trun.dataStart];
+                    const trFlags = (bytes[trun.dataStart + 1] << 16) | (bytes[trun.dataStart + 2] << 8) | bytes[trun.dataStart + 3];
+                    const count = readMp4U32(view, trun.dataStart + 4);
+                    if (count > trackSampleLimit || parsedSampleTotal + count > maxSamples) {
+                        throw new Error('MP4 样本总数过多');
+                    }
+                    let tp = trun.dataStart + 8;
+                    if (trFlags & 0x000001) {
+                        requireMp4Range(bytes, tp, 4, trun.end, 'trun');
+                        dataPos = baseDataOffset + view.getInt32(tp, false);
+                        tp += 4;
+                    }
+                    let firstSampleFlags = defaultFlags;
+                    const hasFirstFlags = Boolean(trFlags & 0x000004);
+                    if (hasFirstFlags) {
+                        requireMp4Range(bytes, tp, 4, trun.end, 'trun');
+                        firstSampleFlags = readMp4U32(view, tp);
+                        tp += 4;
+                    }
+                    const entrySize = (trFlags & 0x000100 ? 4 : 0)
+                        + (trFlags & 0x000200 ? 4 : 0)
+                        + (trFlags & 0x000400 ? 4 : 0)
+                        + (trFlags & 0x000800 ? 4 : 0);
+                    requireMp4Range(bytes, tp, count * entrySize, trun.end, 'trun');
+                    parsedSampleTotal += count;
+                    for (let i = 0; i < count; i++) {
+                        const dur = (trFlags & 0x000100) ? (tp += 4, readMp4U32(view, tp - 4)) : defaultDuration;
+                        const size = (trFlags & 0x000200) ? (tp += 4, readMp4U32(view, tp - 4)) : defaultSize;
+                        const sFlags = (trFlags & 0x000400)
+                            ? (tp += 4, readMp4U32(view, tp - 4))
+                            : (i === 0 && hasFirstFlags ? firstSampleFlags : defaultFlags);
+                        let cts = 0;
+                        if (trFlags & 0x000800) {
+                            cts = trVer === 0 ? readMp4U32(view, tp) : view.getInt32(tp, false);
+                            tp += 4;
+                        }
+                        const isNonSync = Boolean((sFlags >>> 16) & 1);
+                        if (dataPos >= 0 && dataPos + size <= bytes.length) {
+                            track.samples.push({
+                                offset: dataPos,
+                                size,
+                                dts: curDts,
+                                pts: curDts + cts,
+                                duration: dur,
+                                isKey: !isNonSync
+                            });
+                        }
+                        dataPos += size;
+                        curDts += dur;
+                    }
+                }
+                previousTrafDataEnd = dataPos;
+                trackDtsCursor.set(trackId, curDts);
+                if (curDts > track.duration) track.duration = curDts;
+            }
+        }
+
+        return { movieTimescale, tracks };
+    }
+
+    function createPresentationSamples(track) {
+        const ordered = [...track.samples].sort((a, b) => a.pts - b.pts || a.dts - b.dts);
+        let cumulative = 0;
+        return ordered.map((sample, index) => {
+            const next = ordered[index + 1];
+            const duration = next
+                ? Math.max(1, next.pts - sample.pts)
+                : Math.max(1, track.duration > 0 ? track.duration - cumulative : (sample.duration || 1));
+            cumulative += duration;
+            return { ...sample, presentationDuration: duration };
+        });
+    }
+
+    function isIdentityTrackMatrix(matrix) {
+        if (!matrix) return true;
+        const identity = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+        return matrix.length === identity.length && matrix.every((value, index) => value === identity[index]);
+    }
+
+    function assertSupportedVideoMetadata(vTrack, aTrack = null) {
+        if (vTrack.sarWidth !== 1 || vTrack.sarHeight !== 1 || !isIdentityTrackMatrix(vTrack.matrix)) {
+            throw new Error('当前 MP4 使用非 1:1 像素宽高比或旋转/变换矩阵，请改用本地 FFmpeg 命令');
+        }
+        if (aTrack?.hasEditList) {
+            throw new Error('当前 MP4 音轨含编辑列表或 priming，请改用本地 FFmpeg 命令以保留时间轴');
+        }
+    }
+
+    function createCropDetector(width, height, limit = 24, round = 2) {
+        let x1 = width - 1;
+        let y1 = height - 1;
+        let x2 = 0;
+        let y2 = 0;
+        let frameCount = 0;
+
+        function updateFromLuma(yData, stride, offset = 0) {
+            frameCount += 1;
+            const rowDark = row => {
+                let sum = 0;
+                const base = offset + row * stride;
+                for (let x = 0; x < width; x++) sum += yData[base + x];
+                return sum <= limit * width;
+            };
+            const colDark = col => {
+                let sum = 0;
+                let ptr = offset + col;
+                for (let y = 0; y < height; y++) {
+                    sum += yData[ptr];
+                    ptr += stride;
+                }
+                return sum <= limit * height;
+            };
+            let top = 0;
+            while (top < y1 && rowDark(top)) top++;
+            if (top < y1) y1 = top;
+
+            let bottom = height - 1;
+            while (bottom > y2 && rowDark(bottom)) bottom--;
+            if (bottom > y2) y2 = bottom;
+
+            let left = 0;
+            while (left < x1 && colDark(left)) left++;
+            if (left < x1) x1 = left;
+
+            let right = width - 1;
+            while (right > x2 && colDark(right)) right--;
+            if (right > x2) x2 = right;
+        }
+
+        function updateFromRgba(rgba) {
+            const yPlane = new Uint8Array(width * height);
+            for (let i = 0, p = 0; i < yPlane.length; i++, p += 4) {
+                yPlane[i] = 16 + ((66 * rgba[p] + 129 * rgba[p + 1] + 25 * rgba[p + 2] + 128) >> 8);
+            }
+            updateFromLuma(yPlane, width, 0);
+        }
+
+        function finish() {
+            if (!frameCount || x2 < x1 || y2 < y1) {
+                return { x: 0, y: 0, w: width, h: height, cropped: false };
+            }
+            let x = x1;
+            let y = y1;
+            let w = x2 - x1 + 1;
+            let h = y2 - y1 + 1;
+            if (round > 1) {
+                if (x % round !== 0) {
+                    const delta = round - (x % round);
+                    x += delta;
+                    w -= delta;
+                }
+                if (y % round !== 0) {
+                    const delta = round - (y % round);
+                    y += delta;
+                    h -= delta;
+                }
+                w = Math.floor(w / round) * round;
+                h = Math.floor(h / round) * round;
+            }
+            if (w < 16 || h < 16 || x + w > width || y + h > height || w * h < width * height * 0.25) {
+                return { x: 0, y: 0, w: width, h: height, cropped: false };
+            }
+            const cropped = x !== 0 || y !== 0 || w !== width || h !== height;
+            return { x, y, w, h, cropped };
+        }
+
+        return { updateFromLuma, updateFromRgba, finish };
+    }
+
+    async function decodeVideoFramesPass(videoTrack, signal, onFrame) {
+        if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+            throw new Error('当前浏览器不支持 WebCodecs VideoDecoder');
+        }
+        const config = {
+            codec: videoTrack.codec,
+            codedWidth: videoTrack.width,
+            codedHeight: videoTrack.height,
+            description: videoTrack.description
+        };
+        const supported = await VideoDecoder.isConfigSupported(config);
+        if (!supported?.supported) throw new Error(`浏览器暂不支持解码 ${videoTrack.codec}`);
+
+        const queue = [];
+        let decodeError = null;
+        let frameIndex = 0;
+        const decoder = new VideoDecoder({
+            output: frame => queue.push(frame),
+            error: err => { decodeError = err; }
+        });
+        decoder.configure(config);
+
+        async function drainQueue() {
+            while (queue.length > 0) {
+                const frame = queue.shift();
+                try {
+                    if (signal?.aborted) throw createAbortError();
+                    if (decodeError) throw decodeError;
+                    await onFrame(frame, frameIndex++);
+                } finally {
+                    frame.close();
+                }
+            }
+        }
+
+        try {
+            const timescale = videoTrack.timescale || 1000;
+            for (let i = 0; i < videoTrack.samples.length; i++) {
+                if (signal?.aborted) throw createAbortError();
+                if (decodeError) throw decodeError;
+                const sample = videoTrack.samples[i];
+                const chunkData = videoTrack.rawBytes.subarray(sample.offset, sample.offset + sample.size);
+                decoder.decode(new EncodedVideoChunk({
+                    type: sample.isKey ? 'key' : 'delta',
+                    timestamp: Math.round((sample.pts * 1e6) / timescale),
+                    duration: Math.round((sample.duration * 1e6) / timescale),
+                    data: chunkData
+                }));
+                if (queue.length >= 2 || decoder.decodeQueueSize >= 4) {
+                    await yieldToMain();
+                    await drainQueue();
+                }
+            }
+            await awaitWithAbort(decoder.flush(), signal);
+            await drainQueue();
+            if (decodeError) throw decodeError;
+            return frameIndex;
+        } finally {
+            while (queue.length > 0) queue.shift().close();
+            try { decoder.close(); } catch (_) {}
+        }
+    }
+
+    async function createCroppedVideoFrame(frame, crop, fallbackDurationUs, cropCanvas, cropCtx) {
+        const timestamp = frame.timestamp;
+        const duration = frame.duration || fallbackDurationUs;
+        if (frame.format === 'I420' || frame.format === 'NV12') {
+            const size = frame.allocationSize();
+            const src = new Uint8Array(size);
+            const layout = await frame.copyTo(src);
+            const w = crop.w;
+            const h = crop.h;
+            const cw = w >> 1;
+            const ch = h >> 1;
+            const cx = crop.x >> 1;
+            const cy = crop.y >> 1;
+            const colorSpace = frame.colorSpace?.toJSON ? frame.colorSpace.toJSON() : undefined;
+            if (frame.format === 'I420') {
+                const out = new Uint8Array(w * h + cw * ch * 2);
+                let dst = 0;
+                for (let y = 0; y < h; y++) {
+                    const sOff = layout[0].offset + (crop.y + y) * layout[0].stride + crop.x;
+                    out.set(src.subarray(sOff, sOff + w), dst);
+                    dst += w;
+                }
+                for (let y = 0; y < ch; y++) {
+                    const sOff = layout[1].offset + (cy + y) * layout[1].stride + cx;
+                    out.set(src.subarray(sOff, sOff + cw), dst);
+                    dst += cw;
+                }
+                for (let y = 0; y < ch; y++) {
+                    const sOff = layout[2].offset + (cy + y) * layout[2].stride + cx;
+                    out.set(src.subarray(sOff, sOff + cw), dst);
+                    dst += cw;
+                }
+                return new VideoFrame(out, {
+                    format: 'I420', codedWidth: w, codedHeight: h,
+                    timestamp, duration, colorSpace
+                });
+            }
+            const out = new Uint8Array(w * h + w * ch);
+            let dst = 0;
+            for (let y = 0; y < h; y++) {
+                const sOff = layout[0].offset + (crop.y + y) * layout[0].stride + crop.x;
+                out.set(src.subarray(sOff, sOff + w), dst);
+                dst += w;
+            }
+            for (let y = 0; y < ch; y++) {
+                const sOff = layout[1].offset + (cy + y) * layout[1].stride + crop.x;
+                out.set(src.subarray(sOff, sOff + w), dst);
+                dst += w;
+            }
+            return new VideoFrame(out, {
+                format: 'NV12', codedWidth: w, codedHeight: h,
+                timestamp, duration, colorSpace
+            });
+        }
+        cropCtx.drawImage(frame, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.w, crop.h);
+        return new VideoFrame(cropCanvas, { timestamp, duration });
+    }
+
+    function mp4U32(value) {
+        const buf = new Uint8Array(4);
+        new DataView(buf.buffer).setUint32(0, value >>> 0, false);
+        return buf;
+    }
+
+    function mp4U16(value) {
+        const buf = new Uint8Array(2);
+        new DataView(buf.buffer).setUint16(0, value & 0xffff, false);
+        return buf;
+    }
+
+    function asciiBytes(text) {
+        const buf = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) buf[i] = text.charCodeAt(i) & 0xff;
+        return buf;
+    }
+
+    function concatUint8Arrays(parts) {
+        let total = 0;
+        for (const part of parts) total += part.length;
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const part of parts) {
+            out.set(part, offset);
+            offset += part.length;
+        }
+        return out;
+    }
+
+    function makeMp4Box(type, ...parts) {
+        const body = concatUint8Arrays(parts);
+        return concatUint8Arrays([mp4U32(8 + body.length), asciiBytes(type), body]);
+    }
+
+    function makeMp4FullBox(type, version, flags, ...parts) {
+        const vf = new Uint8Array([version & 0xff, (flags >> 16) & 0xff, (flags >> 8) & 0xff, flags & 0xff]);
+        return makeMp4Box(type, vf, ...parts);
+    }
+
+    function buildMp4Mux({ width, height, timescale, videoChunks, avcC, audioTrack = null }) {
+        if (!videoChunks?.length) throw new Error('无有效视频帧可封装');
+        if (!avcC || avcC.length < 7) throw new Error('缺少 H.264 avcC 配置');
+
+        const ftyp = makeMp4Box('ftyp', asciiBytes('isom'), mp4U32(512), asciiBytes('isomiso2avc1mp41'));
+        const videoDurs = videoChunks.map(c => Math.max(1, c.durationTicks));
+        const totalVideoTicks = videoDurs.reduce((a, b) => a + b, 0);
+        const hasAudio = Boolean(audioTrack?.samples?.length && audioTrack.sampleEntryRaw);
+        const audioDurs = hasAudio ? audioTrack.samples.map(s => Math.max(1, s.duration)) : [];
+        const totalAudioTicks = audioDurs.reduce((a, b) => a + b, 0);
+        const mvhdTimescale = 1000;
+        const videoMovieDuration = Math.max(1, Math.round((totalVideoTicks / timescale) * mvhdTimescale));
+        const audioMovieDuration = hasAudio
+            ? Math.max(1, Math.round((totalAudioTicks / (audioTrack.timescale || 48000)) * mvhdTimescale))
+            : 0;
+        const movieDuration = Math.max(videoMovieDuration, audioMovieDuration);
+
+        function buildStts(durs) {
+            const runs = [];
+            for (const d of durs) {
+                if (runs.length && runs[runs.length - 1][1] === d) runs[runs.length - 1][0]++;
+                else runs.push([1, d]);
+            }
+            const parts = [mp4U32(runs.length)];
+            for (const [cnt, delta] of runs) parts.push(mp4U32(cnt), mp4U32(delta));
+            return makeMp4FullBox('stts', 0, 0, ...parts);
+        }
+
+        function buildStsz(sizes) {
+            const parts = [mp4U32(0), mp4U32(sizes.length)];
+            for (const size of sizes) parts.push(mp4U32(size));
+            return makeMp4FullBox('stsz', 0, 0, ...parts);
+        }
+
+        function buildStss(chunks) {
+            const keys = [];
+            for (let i = 0; i < chunks.length; i++) if (chunks[i].isKey) keys.push(i + 1);
+            const parts = [mp4U32(keys.length)];
+            for (const k of keys) parts.push(mp4U32(k));
+            return makeMp4FullBox('stss', 0, 0, ...parts);
+        }
+
+        function buildStsc(count) {
+            return makeMp4FullBox('stsc', 0, 0, mp4U32(1), mp4U32(1), mp4U32(count), mp4U32(1));
+        }
+
+        function buildStco(offset) {
+            return makeMp4FullBox('stco', 0, 0, mp4U32(1), mp4U32(offset));
+        }
+
+        const identityMatrix = concatUint8Arrays([
+            mp4U32(0x00010000), mp4U32(0), mp4U32(0),
+            mp4U32(0), mp4U32(0x00010000), mp4U32(0),
+            mp4U32(0), mp4U32(0), mp4U32(0x40000000)
+        ]);
+        const dinf = makeMp4Box('dinf', makeMp4FullBox('dref', 0, 0, mp4U32(1), makeMp4FullBox('url ', 0, 1)));
+
+        const avc1Head = new Uint8Array(78);
+        const avc1View = new DataView(avc1Head.buffer);
+        avc1View.setUint16(6, 1, false);
+        avc1View.setUint16(24, width, false);
+        avc1View.setUint16(26, height, false);
+        avc1View.setUint32(28, 0x00480000, false);
+        avc1View.setUint32(32, 0x00480000, false);
+        avc1View.setUint16(40, 1, false);
+        avc1View.setUint16(74, 0x0018, false);
+        avc1View.setInt16(76, -1, false);
+        const avc1 = makeMp4Box('avc1', avc1Head, makeMp4Box('avcC', avcC), makeMp4Box('pasp', mp4U32(1), mp4U32(1)));
+        const videoStsd = makeMp4FullBox('stsd', 0, 0, mp4U32(1), avc1);
+
+        function buildVideoTrak(mdatVideoOffset) {
+            const tkhd = makeMp4FullBox('tkhd', 0, 3,
+                mp4U32(0), mp4U32(0), mp4U32(1), mp4U32(0), mp4U32(videoMovieDuration),
+                new Uint8Array(8), mp4U16(0), mp4U16(0), mp4U16(0), mp4U16(0),
+                identityMatrix, mp4U32(width << 16), mp4U32(height << 16)
+            );
+            const mdhd = makeMp4FullBox('mdhd', 0, 0, mp4U32(0), mp4U32(0), mp4U32(timescale), mp4U32(totalVideoTicks), mp4U16(0x55c4), mp4U16(0));
+            const hdlr = makeMp4FullBox('hdlr', 0, 0, mp4U32(0), asciiBytes('vide'), new Uint8Array(12), asciiBytes('VideoHandler\0'));
+            const vmhd = makeMp4FullBox('vmhd', 0, 1, new Uint8Array(8));
+            const stbl = makeMp4Box('stbl',
+                videoStsd,
+                buildStts(videoDurs),
+                buildStss(videoChunks),
+                buildStsc(videoChunks.length),
+                buildStsz(videoChunks.map(c => c.data.length)),
+                buildStco(mdatVideoOffset)
+            );
+            return makeMp4Box('trak', tkhd, makeMp4Box('mdia', mdhd, hdlr, makeMp4Box('minf', vmhd, dinf, stbl)));
+        }
+
+        function buildAudioTrak(mdatAudioOffset) {
+            if (!hasAudio) return null;
+            const tkhd = makeMp4FullBox('tkhd', 0, 3,
+                mp4U32(0), mp4U32(0), mp4U32(2), mp4U32(0), mp4U32(audioMovieDuration),
+                new Uint8Array(8), mp4U16(0), mp4U16(0), mp4U16(0x0100), mp4U16(0),
+                identityMatrix, mp4U32(0), mp4U32(0)
+            );
+            const mdhd = makeMp4FullBox('mdhd', 0, 0, mp4U32(0), mp4U32(0), mp4U32(audioTrack.timescale || 48000), mp4U32(totalAudioTicks), mp4U16(0x55c4), mp4U16(0));
+            const hdlr = makeMp4FullBox('hdlr', 0, 0, mp4U32(0), asciiBytes('soun'), new Uint8Array(12), asciiBytes('SoundHandler\0'));
+            const smhd = makeMp4FullBox('smhd', 0, 0, new Uint8Array(4));
+            const aStsd = makeMp4FullBox('stsd', 0, 0, mp4U32(1), audioTrack.sampleEntryRaw);
+            const stbl = makeMp4Box('stbl',
+                aStsd,
+                buildStts(audioDurs),
+                buildStsc(audioTrack.samples.length),
+                buildStsz(audioTrack.samples.map(s => s.size)),
+                buildStco(mdatAudioOffset)
+            );
+            return makeMp4Box('trak', tkhd, makeMp4Box('mdia', mdhd, hdlr, makeMp4Box('minf', smhd, dinf, stbl)));
+        }
+
+        const mvhd = makeMp4FullBox('mvhd', 0, 0,
+            mp4U32(0), mp4U32(0), mp4U32(mvhdTimescale), mp4U32(movieDuration),
+            mp4U32(0x00010000), mp4U16(0x0100), new Uint8Array(10),
+            identityMatrix, new Uint8Array(24), mp4U32(hasAudio ? 3 : 2)
+        );
+
+        const videoDataSize = videoChunks.reduce((sum, chunk) => sum + chunk.data.length, 0);
+        const audioDataSize = hasAudio
+            ? audioTrack.samples.reduce((sum, sample) => sum + sample.size, 0)
+            : 0;
+        if (videoDataSize + audioDataSize > MAX_BROWSER_MP4_OUTPUT_BYTES) {
+            throw createMediaLimitError('MP4 输出超过 64 MiB 浏览器内处理上限');
+        }
+        const videoDataBytes = concatUint8Arrays(videoChunks.map(c => c.data));
+        const audioDataBytes = hasAudio
+            ? concatUint8Arrays(audioTrack.samples.map(s => audioTrack.rawBytes.subarray(s.offset, s.offset + s.size)))
+            : new Uint8Array(0);
+
+        const dummyAudio = buildAudioTrak(0);
+        const dummyMoov = makeMp4Box('moov', mvhd, buildVideoTrak(0), ...(dummyAudio ? [dummyAudio] : []));
+        const videoOffset = ftyp.length + dummyMoov.length + 8;
+        const audioOffset = videoOffset + videoDataBytes.length;
+
+        const finalAudio = buildAudioTrak(audioOffset);
+        const finalMoov = makeMp4Box('moov', mvhd, buildVideoTrak(videoOffset), ...(finalAudio ? [finalAudio] : []));
+        const mdat = makeMp4Box('mdat', videoDataBytes, audioDataBytes);
+        return concatUint8Arrays([ftyp, finalMoov, mdat]);
+    }
+
+    function createMediaLimitError(message) {
+        const error = new Error(message);
+        error.name = 'MediaLimitError';
+        return error;
+    }
+
+    function ensureGifFrameBudget(width, height, frameCount) {
+        if (!Number.isInteger(width) || !Number.isInteger(height)
+            || ![width, height, frameCount].every(value => Number.isInteger(value) && value > 0)) {
+            throw new Error('没有可编码的 GIF 视频帧');
+        }
+        if (width > 65535 || height > 65535) {
+            throw createMediaLimitError('GIF 尺寸超过 65535 像素限制');
+        }
+        if (width * height * frameCount > MAX_BROWSER_GIF_PIXELS) {
+            throw createMediaLimitError(`GIF 解码帧超过 ${Math.round(MAX_BROWSER_GIF_PIXELS / 1024 / 1024)} Mi 像素上限，请先用本地 FFmpeg 缩小尺寸或帧数`);
+        }
+    }
+
+    function buildMedianCutPalette(rgbaFrames, maxColors = 256) {
+        const counts = new Map();
+        const totalPixels = rgbaFrames.length * (rgbaFrames[0].length >> 2);
+        const step = Math.max(1, Math.floor(totalPixels / 65536));
+        let idx = 0;
+        for (const rgba of rgbaFrames) {
+            for (let p = 0; p < rgba.length; p += 4) {
+                if (idx % step === 0) {
+                    const key = ((rgba[p] >> 2) << 12) | ((rgba[p + 1] >> 2) << 6) | (rgba[p + 2] >> 2);
+                    counts.set(key, (counts.get(key) || 0) + 1);
+                }
+                idx++;
+            }
+        }
+        const items = [];
+        for (const [k, weight] of counts) {
+            items.push({
+                r: ((k >> 12) & 63) * 4 + 2,
+                g: ((k >> 6) & 63) * 4 + 2,
+                b: (k & 63) * 4 + 2,
+                w: weight
+            });
+        }
+        if (!items.length) return { palette: new Uint8Array(256 * 3), count: 1 };
+
+        function boxStats(arr) {
+            let rMin = 255, rMax = 0, gMin = 255, gMax = 0, bMin = 255, bMax = 0, totalW = 0;
+            for (const it of arr) {
+                if (it.r < rMin) rMin = it.r;
+                if (it.r > rMax) rMax = it.r;
+                if (it.g < gMin) gMin = it.g;
+                if (it.g > gMax) gMax = it.g;
+                if (it.b < bMin) bMin = it.b;
+                if (it.b > bMax) bMax = it.b;
+                totalW += it.w;
+            }
+            const rRange = rMax - rMin;
+            const gRange = gMax - gMin;
+            const bRange = bMax - bMin;
+            const ch = gRange >= rRange && gRange >= bRange ? 'g' : (rRange >= bRange ? 'r' : 'b');
+            return { arr, range: Math.max(rRange, gRange, bRange), ch, totalW };
+        }
+
+        const boxes = [boxStats(items)];
+        while (boxes.length < maxColors) {
+            let bestIdx = -1;
+            let bestScore = -1;
+            for (let i = 0; i < boxes.length; i++) {
+                const box = boxes[i];
+                if (box.arr.length < 2 || box.range === 0) continue;
+                const score = box.range * Math.sqrt(box.totalW);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < 0) break;
+            const box = boxes.splice(bestIdx, 1)[0];
+            box.arr.sort((a, b) => a[box.ch] - b[box.ch]);
+            const half = box.totalW / 2;
+            let acc = 0;
+            let split = 1;
+            for (let i = 0; i < box.arr.length - 1; i++) {
+                acc += box.arr[i].w;
+                if (acc >= half) {
+                    split = i + 1;
+                    break;
+                }
+            }
+            boxes.push(boxStats(box.arr.slice(0, split)), boxStats(box.arr.slice(split)));
+        }
+
+        const palette = new Uint8Array(256 * 3);
+        const count = Math.min(256, boxes.length);
+        for (let i = 0; i < count; i++) {
+            let rSum = 0, gSum = 0, bSum = 0, wSum = 0;
+            for (const it of boxes[i].arr) {
+                rSum += it.r * it.w;
+                gSum += it.g * it.w;
+                bSum += it.b * it.w;
+                wSum += it.w;
+            }
+            if (wSum > 0) {
+                palette[i * 3] = Math.round(rSum / wSum);
+                palette[i * 3 + 1] = Math.round(gSum / wSum);
+                palette[i * 3 + 2] = Math.round(bSum / wSum);
+            }
+        }
+        return { palette, count };
+    }
+
+    function lzwEncodeGif(indices) {
+        const minCodeSize = 8;
+        const clearCode = 256;
+        const eoiCode = 257;
+        const chunks = [];
+        let block = new Uint8Array(255);
+        let blockLen = 0;
+        let bitBuf = 0;
+        let bitCnt = 0;
+
+        function emitByte(value) {
+            block[blockLen++] = value;
+            if (blockLen === 255) {
+                chunks.push(new Uint8Array([255]), block);
+                block = new Uint8Array(255);
+                blockLen = 0;
+            }
+        }
+
+        function emitCode(code, size) {
+            bitBuf |= code << bitCnt;
+            bitCnt += size;
+            while (bitCnt >= 8) {
+                emitByte(bitBuf & 0xff);
+                bitBuf >>>= 8;
+                bitCnt -= 8;
+            }
+        }
+
+        const tableSize = 8192;
+        const keys = new Int32Array(tableSize).fill(-1);
+        const vals = new Int16Array(tableSize);
+        let codeSize = 9;
+        let nextCode = 258;
+
+        function resetTable() {
+            keys.fill(-1);
+            codeSize = 9;
+            nextCode = 258;
+        }
+
+        emitCode(clearCode, codeSize);
+        if (indices.length > 0) {
+            let prefix = indices[0];
+            for (let i = 1; i < indices.length; i++) {
+                const k = indices[i];
+                const key = (prefix << 8) | k;
+                let slot = ((key * 2654435761) >>> 19) & (tableSize - 1);
+                let found = -1;
+                while (keys[slot] !== -1) {
+                    if (keys[slot] === key) {
+                        found = vals[slot];
+                        break;
+                    }
+                    slot = (slot + 1) & (tableSize - 1);
+                }
+                if (found !== -1) {
+                    prefix = found;
+                } else {
+                    emitCode(prefix, codeSize);
+                    if (nextCode < 4096) {
+                        keys[slot] = key;
+                        vals[slot] = nextCode++;
+                        if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++;
+                    } else {
+                        emitCode(clearCode, codeSize);
+                        resetTable();
+                    }
+                    prefix = k;
+                }
+            }
+            emitCode(prefix, codeSize);
+        }
+        emitCode(eoiCode, codeSize);
+        if (bitCnt > 0) emitByte(bitBuf & 0xff);
+        if (blockLen > 0) chunks.push(new Uint8Array([blockLen]), block.subarray(0, blockLen));
+        chunks.push(new Uint8Array(1));
+        return concatUint8Arrays([new Uint8Array([minCodeSize]), ...chunks]);
+    }
+
+    async function encodeAnimatedGif(rgbaFrames, width, height, delaysCs, signal) {
+        if (!rgbaFrames?.length || width <= 0 || height <= 0) {
+            throw new Error('没有可编码的 GIF 视频帧');
+        }
+        ensureGifFrameBudget(width, height, rgbaFrames.length);
+        const { palette, count } = buildMedianCutPalette(rgbaFrames, 256);
+        const lut = new Int16Array(32768).fill(-1);
+        function nearestColor(r, g, b) {
+            const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            const cached = lut[key];
+            if (cached !== -1) return cached;
+            let best = 0;
+            let bestDist = 1e9;
+            for (let i = 0; i < count; i++) {
+                const dr = r - palette[i * 3];
+                const dg = g - palette[i * 3 + 1];
+                const db = b - palette[i * 3 + 2];
+                const dist = dr * dr * 2 + dg * dg * 4 + db * db;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = i;
+                }
+            }
+            lut[key] = best;
+            return best;
+        }
+
+        const parts = [];
+        const header = new Uint8Array(13);
+        header.set(asciiBytes('GIF89a'), 0);
+        header[6] = width & 0xff;
+        header[7] = (width >> 8) & 0xff;
+        header[8] = height & 0xff;
+        header[9] = (height >> 8) & 0xff;
+        header[10] = 0xf7;
+        header[11] = 0;
+        header[12] = 49; // Pixel Aspect Ratio 1:1
+        parts.push(header, palette);
+        let outputBytes = header.length + palette.length + 20;
+
+        // NETSCAPE2.0 infinite loop application extension
+        parts.push(new Uint8Array([
+            0x21, 0xff, 0x0b,
+            0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30,
+            0x03, 0x01, 0x00, 0x00, 0x00
+        ]));
+
+        const bayer = [-6, 2, 4, -4];
+        const indices = new Uint8Array(width * height);
+        for (let f = 0; f < rgbaFrames.length; f++) {
+            if (signal?.aborted) throw createAbortError();
+            if (f > 0 && f % 4 === 0) await yieldToMain();
+            const rgba = rgbaFrames[f];
+            const delay = Math.max(2, Math.min(65535, delaysCs[f] || 7));
+            parts.push(new Uint8Array([0x21, 0xf9, 0x04, 0x04, delay & 0xff, (delay >> 8) & 0xff, 0x00, 0x00]));
+            const imgDesc = new Uint8Array(10);
+            imgDesc[0] = 0x2c;
+            imgDesc[5] = width & 0xff;
+            imgDesc[6] = (width >> 8) & 0xff;
+            imgDesc[7] = height & 0xff;
+            imgDesc[8] = (height >> 8) & 0xff;
+            parts.push(imgDesc);
+
+            let p = 0;
+            for (let y = 0; y < height; y++) {
+                const by = (y & 1) << 1;
+                for (let x = 0; x < width; x++) {
+                    const d = bayer[by | (x & 1)];
+                    const r = Math.max(0, Math.min(255, rgba[p] + d));
+                    const g = Math.max(0, Math.min(255, rgba[p + 1] + d));
+                    const b = Math.max(0, Math.min(255, rgba[p + 2] + d));
+                    indices[y * width + x] = nearestColor(r, g, b);
+                    p += 4;
+                }
+            }
+            const frameBytes = lzwEncodeGif(indices);
+            outputBytes += 8 + 10 + frameBytes.length;
+            if (outputBytes > MAX_BROWSER_GIF_OUTPUT_BYTES) {
+                throw createMediaLimitError('GIF 输出超过 64 MiB 浏览器内处理上限');
+            }
+            parts.push(frameBytes);
+        }
+        parts.push(new Uint8Array([0x3b]));
+        return concatUint8Arrays(parts);
+    }
+
+    async function pickH264EncoderConfig(width, height, fps) {
+        if (typeof VideoEncoder !== 'function') {
+            throw new Error('当前浏览器不支持 WebCodecs VideoEncoder，请改用本地 FFmpeg 命令');
+        }
+        const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+        const levelHex = mbs <= 3600 ? '1f' : mbs <= 8192 ? '28' : '33';
+        const bitrate = Math.max(400_000, Math.min(8_000_000, Math.round(width * height * Math.max(10, fps) * 0.45)));
+        const candidates = [
+            `avc1.4d40${levelHex}`,
+            `avc1.4200${levelHex}`,
+            `avc1.6400${levelHex}`,
+            'avc1.4d4015',
+            'avc1.42001e'
+        ];
+        for (const codec of candidates) {
+            const config = { codec, width, height, bitrate, framerate: fps, avc: { format: 'avc' } };
+            try {
+                const sup = await VideoEncoder.isConfigSupported(config);
+                if (sup?.supported) return config;
+            } catch (_) {}
+        }
+        throw new Error('当前浏览器不支持 H.264 WebCodecs 编码，请改用本地 FFmpeg 命令');
+    }
+
+    async function trimMp4BufferInBrowser(arrayBuffer, { signal, onStage } = {}) {
+        if (arrayBuffer.byteLength > MAX_BROWSER_TRIM_BYTES) {
+            throw new Error('视频超过 64 MB，请改用「自动去黑边」本地 FFmpeg 命令');
+        }
+        const parsed = parseMp4Tracks(arrayBuffer, { maxVideoSamples: 3600 });
+        const vTrack = parsed.tracks.find(track => track.handler === 'vide');
+        const aTrack = parsed.tracks.find(track => track.handler === 'soun') || null;
+        if (!vTrack || !vTrack.samples.length || !vTrack.codec || !vTrack.description) {
+            throw new Error('当前 MP4 轨道不是可浏览器重编码的 H.264 视频，请改用本地 FFmpeg 命令');
+        }
+        assertSupportedVideoMetadata(vTrack, aTrack);
+
+        const timescale = vTrack.timescale || 1000;
+        const presentationSamples = createPresentationSamples(vTrack);
+        const durationSec = vTrack.duration > 0 ? vTrack.duration / timescale
+            : vTrack.samples.reduce((sum, s) => sum + s.duration, 0) / timescale;
+
+        onStage?.('detecting');
+        let origW = vTrack.width;
+        let origH = vTrack.height;
+        let detector = null;
+        let scanCanvas = null;
+        let scanCtx = null;
+
+        const frameCount = await decodeVideoFramesPass(vTrack, signal, async (frame) => {
+            if (!detector) {
+                origW = frame.codedWidth || frame.displayWidth || vTrack.width;
+                origH = frame.codedHeight || frame.displayHeight || vTrack.height;
+                if ((frame.displayWidth && frame.displayWidth !== origW)
+                    || (frame.displayHeight && frame.displayHeight !== origH)) {
+                    throw new Error('当前 MP4 使用非 1:1 像素宽高比，请改用本地 FFmpeg 命令');
+                }
+                detector = createCropDetector(origW, origH, 24, 2);
+            }
+            if (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A') {
+                const size = frame.allocationSize();
+                const buf = new Uint8Array(size);
+                const layout = await frame.copyTo(buf);
+                detector.updateFromLuma(buf, layout[0].stride, layout[0].offset);
+            } else {
+                if (!scanCanvas) {
+                    scanCanvas = document.createElement('canvas');
+                    scanCanvas.width = origW;
+                    scanCanvas.height = origH;
+                    scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+                }
+                scanCtx.drawImage(frame, 0, 0, origW, origH);
+                detector.updateFromRgba(scanCtx.getImageData(0, 0, origW, origH).data);
+            }
+        });
+
+        const crop = detector ? detector.finish() : { x: 0, y: 0, w: origW, h: origH, cropped: false };
+        if (!crop.cropped) {
+            return {
+                bytes: new Uint8Array(arrayBuffer),
+                mime: 'video/mp4',
+                cropped: false,
+                reencoded: false,
+                origW,
+                origH,
+                crop,
+                frameCount,
+                durationSec
+            };
+        }
+
+        onStage?.('encoding-mp4');
+        const fps = durationSec > 0 ? Math.max(1, Math.round(frameCount / durationSec)) : 15;
+        const encConfig = await pickH264EncoderConfig(crop.w, crop.h, fps);
+
+        const chunks = [];
+        let avcC = null;
+        let encError = null;
+        let encodedBytes = 0;
+        const encoder = new VideoEncoder({
+            output: (chunk, meta) => {
+                encodedBytes += chunk.byteLength;
+                if (encodedBytes > MAX_BROWSER_MP4_OUTPUT_BYTES) {
+                    encError ||= createMediaLimitError('MP4 输出超过 64 MiB 浏览器内处理上限');
+                    return;
+                }
+                if (!avcC && meta?.decoderConfig?.description) {
+                    const desc = meta.decoderConfig.description;
+                    avcC = desc instanceof Uint8Array
+                        ? desc.slice()
+                        : new Uint8Array(desc instanceof ArrayBuffer ? desc : desc.buffer.slice(desc.byteOffset, desc.byteOffset + desc.byteLength));
+                }
+                const data = new Uint8Array(chunk.byteLength);
+                chunk.copyTo(data);
+                chunks.push({
+                    data,
+                    timestamp: chunk.timestamp,
+                    duration: chunk.duration,
+                    isKey: chunk.type === 'key'
+                });
+            },
+            error: err => { encError = err; }
+        });
+        encoder.configure(encConfig);
+
+        const cropCanvas = document.createElement('canvas');
+        cropCanvas.width = crop.w;
+        cropCanvas.height = crop.h;
+        const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
+        try {
+            await decodeVideoFramesPass(vTrack, signal, async (frame, index) => {
+                if (encError) throw encError;
+                const sample = presentationSamples[index] || presentationSamples[presentationSamples.length - 1];
+                const fallbackDurUs = Math.round(((sample?.presentationDuration || 1) * 1e6) / timescale);
+                const croppedFrame = await createCroppedVideoFrame(frame, crop, fallbackDurUs, cropCanvas, cropCtx);
+                try {
+                    encoder.encode(croppedFrame, { keyFrame: index === 0 || index % Math.max(15, fps * 2) === 0 });
+                } finally {
+                    croppedFrame.close();
+                }
+                if (encoder.encodeQueueSize >= 8) await yieldToMain();
+            });
+            await awaitWithAbort(encoder.flush(), signal);
+            if (encError) throw encError;
+        } finally {
+            try { encoder.close(); } catch (_) {}
+        }
+
+        const durationByPts = new Map(presentationSamples.map(sample => [sample.pts, sample.presentationDuration]));
+        for (let i = 0; i < chunks.length; i++) {
+            const sample = presentationSamples[i];
+            const encodedPts = Number.isFinite(chunks[i].timestamp)
+                ? Math.round((chunks[i].timestamp * timescale) / 1e6)
+                : null;
+            chunks[i].durationTicks = durationByPts.get(encodedPts)
+                || sample?.presentationDuration
+                || Math.max(1, Math.round(((chunks[i].duration || (1e6 / fps)) * timescale) / 1e6));
+        }
+
+        const mp4Bytes = buildMp4Mux({
+            width: crop.w,
+            height: crop.h,
+            timescale,
+            videoChunks: chunks,
+            avcC,
+            audioTrack: aTrack
+        });
+        return {
+            bytes: mp4Bytes,
+            mime: 'video/mp4',
+            cropped: true,
+            reencoded: true,
+            origW,
+            origH,
+            crop,
+            frameCount: chunks.length,
+            durationSec
+        };
+    }
+
+    async function decodeFramesViaVideoElement(blob, signal) {
+        const blobUrl = URL.createObjectURL(blob);
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        video.src = blobUrl;
+        try {
+            await new Promise((resolve, reject) => {
+                let settled = false;
+                const cleanup = () => {
+                    signal?.removeEventListener('abort', onAbort);
+                    video.removeEventListener('loadeddata', onLoaded);
+                    video.removeEventListener('error', onError);
+                    window.clearTimeout(timer);
+                };
+                const finish = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    fn(value);
+                };
+                const onAbort = () => finish(reject, createAbortError());
+                const onLoaded = () => finish(resolve);
+                const onError = () => finish(reject, new Error('浏览器无法解码该视频'));
+                const timer = window.setTimeout(() => finish(reject, new Error('视频加载超时')), 15000);
+                signal?.addEventListener('abort', onAbort, { once: true });
+                video.addEventListener('loadeddata', onLoaded, { once: true });
+                video.addEventListener('error', onError, { once: true });
+                if (signal?.aborted) onAbort();
+                else {
+                    try { video.load(); } catch (error) { finish(reject, error); }
+                }
+            });
+            const origW = video.videoWidth;
+            const origH = video.videoHeight;
+            const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+            if (!origW || !origH || !durationSec) throw new Error('无法读取视频尺寸或时长');
+            const fps = 15;
+            const count = Math.min(MAX_BROWSER_GIF_FRAMES, Math.max(1, Math.round(durationSec * fps)));
+            ensureGifFrameBudget(origW, origH, count);
+            const fullCanvas = document.createElement('canvas');
+            fullCanvas.width = origW;
+            fullCanvas.height = origH;
+            const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
+            const detector = createCropDetector(origW, origH, 24, 2);
+            const rawFrames = [];
+            const delaysCs = [];
+            const stepSec = durationSec / count;
+
+            for (let i = 0; i < count; i++) {
+                if (signal?.aborted) throw createAbortError();
+                const target = Math.min(durationSec - 0.001, i * stepSec);
+                await new Promise((resolve, reject) => {
+                    let settled = false;
+                    const cleanup = () => {
+                        signal?.removeEventListener('abort', onAbort);
+                        video.removeEventListener('seeked', onSeeked);
+                        video.removeEventListener('error', onError);
+                        window.clearTimeout(timer);
+                    };
+                    const finish = (fn, value) => {
+                        if (settled) return;
+                        settled = true;
+                        cleanup();
+                        fn(value);
+                    };
+                    const onAbort = () => finish(reject, createAbortError());
+                    const onSeeked = () => finish(resolve);
+                    const onError = () => finish(reject, new Error('视频 seek 失败'));
+                    const timer = window.setTimeout(() => finish(reject, new Error('视频 seek 超时')), 10000);
+                    signal?.addEventListener('abort', onAbort, { once: true });
+                    video.addEventListener('seeked', onSeeked, { once: true });
+                    video.addEventListener('error', onError, { once: true });
+                    if (signal?.aborted) onAbort();
+                    else {
+                        try { video.currentTime = Math.max(0, target); }
+                        catch (error) { finish(reject, error); }
+                    }
+                });
+                fullCtx.drawImage(video, 0, 0, origW, origH);
+                const imgData = fullCtx.getImageData(0, 0, origW, origH).data;
+                detector.updateFromRgba(imgData);
+                rawFrames.push(new Uint8Array(imgData));
+                delaysCs.push(Math.max(2, Math.round(stepSec * 100)));
+            }
+
+            const crop = detector.finish();
+            if (crop.cropped) {
+                for (let i = 0; i < rawFrames.length; i++) {
+                    const src = rawFrames[i];
+                    const dst = new Uint8Array(crop.w * crop.h * 4);
+                    for (let y = 0; y < crop.h; y++) {
+                        const sOff = ((crop.y + y) * origW + crop.x) * 4;
+                        dst.set(src.subarray(sOff, sOff + crop.w * 4), y * crop.w * 4);
+                    }
+                    rawFrames[i] = dst;
+                }
+            }
+
+            return { origW, origH, crop, rgbaFrames: rawFrames, delaysCs, durationSec };
+        } finally {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+            URL.revokeObjectURL(blobUrl);
+        }
+    }
+
+    async function convertMp4ToGifInBrowser(arrayBuffer, { signal, onStage } = {}) {
+        if (arrayBuffer.byteLength > MAX_BROWSER_GIF_BYTES) {
+            throw new Error('视频超过 32 MB，不建议直接导出 GIF');
+        }
+        onStage?.('detecting');
+        let origW = 0;
+        let origH = 0;
+        let crop = null;
+        let rgbaFrames = [];
+        let delaysCs = [];
+        let durationSec = 0;
+
+        let usedWebCodecs = false;
+        if (typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function') {
+            try {
+                const parsed = parseMp4Tracks(arrayBuffer, {
+                    maxSamples: MAX_BROWSER_GIF_FRAMES,
+                    maxVideoSamples: MAX_BROWSER_GIF_FRAMES,
+                    includeAudio: false
+                });
+                const vTrack = parsed.tracks.find(track => track.handler === 'vide');
+                if (vTrack?.samples?.length && vTrack.codec && vTrack.description) {
+                    if (vTrack.width > 0 && vTrack.height > 0) {
+                        ensureGifFrameBudget(vTrack.width, vTrack.height, vTrack.samples.length);
+                    }
+                    assertSupportedVideoMetadata(vTrack);
+                    const timescale = vTrack.timescale || 1000;
+                    const presentationSamples = createPresentationSamples(vTrack);
+                    durationSec = vTrack.duration > 0 ? vTrack.duration / timescale
+                        : vTrack.samples.reduce((sum, s) => sum + s.duration, 0) / timescale;
+
+                    let detector = null;
+                    let scanCanvas = null;
+                    let scanCtx = null;
+                    await decodeVideoFramesPass(vTrack, signal, async (frame) => {
+                        if (!detector) {
+                            origW = frame.codedWidth || frame.displayWidth || vTrack.width;
+                            origH = frame.codedHeight || frame.displayHeight || vTrack.height;
+                            if ((frame.displayWidth && frame.displayWidth !== origW)
+                                || (frame.displayHeight && frame.displayHeight !== origH)) {
+                                throw new Error('当前 MP4 使用非 1:1 像素宽高比，无法按编码像素检边');
+                            }
+                            detector = createCropDetector(origW, origH, 24, 2);
+                        }
+                        if (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A') {
+                            const size = frame.allocationSize();
+                            const buf = new Uint8Array(size);
+                            const layout = await frame.copyTo(buf);
+                            detector.updateFromLuma(buf, layout[0].stride, layout[0].offset);
+                        } else {
+                            if (!scanCanvas) {
+                                scanCanvas = document.createElement('canvas');
+                                scanCanvas.width = origW;
+                                scanCanvas.height = origH;
+                                scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+                            }
+                            scanCtx.drawImage(frame, 0, 0, origW, origH);
+                            detector.updateFromRgba(scanCtx.getImageData(0, 0, origW, origH).data);
+                        }
+                    });
+                    crop = detector ? detector.finish() : { x: 0, y: 0, w: origW, h: origH, cropped: false };
+                    ensureGifFrameBudget(crop.w, crop.h, vTrack.samples.length);
+
+                    onStage?.('encoding-gif');
+                    const cropCanvas = document.createElement('canvas');
+                    cropCanvas.width = crop.w;
+                    cropCanvas.height = crop.h;
+                    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+                    await decodeVideoFramesPass(vTrack, signal, async (frame, index) => {
+                        const sample = presentationSamples[index] || presentationSamples[presentationSamples.length - 1];
+                        cropCtx.drawImage(frame, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.w, crop.h);
+                        rgbaFrames.push(new Uint8Array(cropCtx.getImageData(0, 0, crop.w, crop.h).data));
+                        delaysCs.push(Math.max(2, Math.round(((sample?.presentationDuration || 1) / timescale) * 100)));
+                    });
+                    usedWebCodecs = true;
+                }
+            } catch (error) {
+                if (isAbortError(error) || error?.name === 'MediaLimitError'
+                    || /帧数超过|样本总数过多/.test(error?.message || '')) throw error;
+            }
+        }
+
+        if (!usedWebCodecs) {
+            const decoded = await decodeFramesViaVideoElement(new Blob([arrayBuffer], { type: 'video/mp4' }), signal);
+            ({ origW, origH, crop, rgbaFrames, delaysCs, durationSec } = decoded);
+            onStage?.('encoding-gif');
+        }
+
+        const gifBytes = await encodeAnimatedGif(rgbaFrames, crop.w, crop.h, delaysCs, signal);
+        return {
+            bytes: gifBytes,
+            mime: 'image/gif',
+            cropped: crop.cropped,
+            reencoded: true,
+            origW,
+            origH,
+            crop,
+            frameCount: rgbaFrames.length,
+            durationSec
+        };
+    }
+
+    async function shareBlobFile(blob, filename, description) {
+        try {
+            if (!blob || typeof navigator === 'undefined' || typeof File === 'undefined') return 'unsupported';
+            if (typeof navigator.share !== 'function') return 'unsupported';
+            const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+            if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) return 'unsupported';
+            await navigator.share({ files: [file], title: filename, text: description });
+            return 'shared';
+        } catch (error) {
+            if (isAbortError(error) || error?.name === 'AbortError') return 'cancelled';
+            return 'unsupported';
+        }
+    }
+
+    async function saveProcessedDownload(item, automatic = false) {
+        const blob = item?.readyProcessedBlob;
+        const url = item?.readyProcessedUrl;
+        const filename = item?.readyProcessedName;
+        if (!url || !blob) return;
+        const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+        const isViaLike = /Via|Quark|UCBrowser|QQBrowser|MiuiBrowser/i.test(userAgent);
+        if (isViaLike) {
+            const shareResult = await shareBlobFile(blob, filename, '导出处理后的媒体文件');
+            if (shareResult === 'shared') {
+                showToast(`已打开系统分享保存：${filename}`);
+                return;
+            }
+            if (shareResult === 'cancelled') {
+                showToast('已取消保存');
+                return;
+            }
+        }
+        if (resources.get(item.url) !== item || item.readyProcessedUrl !== url) return;
+        try {
+            triggerAnchorDownload(url, filename);
+        } catch (error) {
+            console.debug('[视频嗅探] 处理结果锚点下载失败', error);
+        }
+        if (!automatic) showToast(`已再次触发下载：${filename}`);
+    }
+
+    async function exportProcessedMedia(item, mode = 'trim-mp4') {
+        if (!item || item.drm || item.live) {
+            showToast('该资源不支持浏览器内处理');
+            return null;
+        }
+        if (mediaExportTasks.has(item.url)) return null;
+
+        const controller = new AbortController();
+        mediaExportTasks.set(item.url, controller);
+        item.processState = 'fetching';
+        item.downloadMessage = mode === 'gif'
+            ? '正在读取视频并准备导出动画 GIF（自动检边去黑边，原 MP4 保留不变）…'
+            : '正在读取视频并检测固定黑边（原件保留不变）…';
+        scheduleRender(false);
+
+        try {
+            const maxBytes = mode === 'gif' ? MAX_BROWSER_GIF_BYTES : MAX_BROWSER_TRIM_BYTES;
+            if ((item.kind === 'video' && item.size > maxBytes)
+                || (item.kind === 'hls' && item.readyDownloadBlob?.size > maxBytes)) {
+                throw new RangeError(`媒体超过 ${Math.ceil(maxBytes / 1024 / 1024)} MiB 浏览器内处理上限`);
+            }
+            let sourceBuffer;
+            if (item.kind === 'hls' && item.readyDownloadBlob) {
+                sourceBuffer = await item.readyDownloadBlob.arrayBuffer();
+            } else {
+                sourceBuffer = await requestMedia(item.url, '', controller.signal, false, maxBytes);
+            }
+            if (controller.signal.aborted) throw createAbortError();
+
+            const onStage = stage => {
+                item.processState = stage;
+                scheduleRender(false);
+            };
+            const result = mode === 'gif'
+                ? await convertMp4ToGifInBrowser(sourceBuffer, { signal: controller.signal, onStage })
+                : await trimMp4BufferInBrowser(sourceBuffer, { signal: controller.signal, onStage });
+
+            if (controller.signal.aborted) throw createAbortError();
+
+            const outputName = processedOutputFilename(item, mode, result.cropped);
+            const blob = new Blob([result.bytes], { type: result.mime });
+            releasePreparedProcessedDownload(item);
+            const blobUrl = URL.createObjectURL(blob);
+            item.readyProcessedUrl = blobUrl;
+            item.readyProcessedName = outputName;
+            item.readyProcessedBlob = blob;
+
+            const sizeInfo = result.cropped
+                ? `${result.origW}×${result.origH} → ${result.crop.w}×${result.crop.h}（裁切 x=${result.crop.x},y=${result.crop.y}）`
+                : `${result.origW}×${result.origH}（未检出固定黑边）`;
+            if (mode === 'gif') {
+                item.downloadMessage = `已导出 GIF：${outputName} · ${sizeInfo} · ${result.frameCount} 帧 · 256 色有损转码，原 MP4 保留不变。`;
+            } else if (result.cropped) {
+                item.downloadMessage = `已导出去黑边 MP4：${outputName} · ${sizeInfo} · ${result.frameCount} 帧 · H.264 有损重编码，原件保留不变。`;
+            } else {
+                item.downloadMessage = `未检出固定黑边（${result.origW}×${result.origH}），已保存未经重编码的原始 MP4：${outputName}（原件未改动）。`;
+            }
+
+            await saveProcessedDownload(item, true);
+            showToast(item.downloadMessage);
+            return { outputName, result, blob };
+        } catch (error) {
+            if (isAbortError(error)) {
+                item.downloadMessage = '已取消浏览器内导出。';
+            } else {
+                item.downloadMessage = `浏览器内导出失败：${cleanShortText(error?.message || '未知错误', 120)}`;
+            }
+            showToast(item.downloadMessage);
+            return null;
+        } finally {
+            if (mediaExportTasks.get(item.url) === controller) mediaExportTasks.delete(item.url);
+            item.processState = '';
+            scheduleRender(false);
+        }
+    }
+
     function fitInputName(item) {
         if (item.drm || item.live || item.downloadState) return '';
         if (item.kind === 'video' && extensionForItem(item) === 'mp4') return displayFilename(item);
@@ -2836,7 +4616,16 @@
             close();
             copyText(bashPlan.command, '已复制 bash/Termux 命令，请在原件目录运行 FFmpeg');
         });
-        actions.append(cancel, copyPs, copyBash);
+        if (canProcessMp4InBrowser(item)) {
+            const directTrim = actionButton('浏览器直接去黑边下载');
+            directTrim.addEventListener('click', () => {
+                close();
+                void exportProcessedMedia(item, 'trim-mp4');
+            });
+            actions.append(cancel, directTrim, copyPs, copyBash);
+        } else {
+            actions.append(cancel, copyPs, copyBash);
+        }
         const instructions = createElement('p', '',
             `先保存原件${psPlan.input === name ? '，确认文件名为' : '并重命名为'} ${psPlan.input}，在该目录运行命令。输出另存为 ${psPlan.output}（-n 禁止覆盖已有文件）。`
         );

@@ -309,6 +309,34 @@ test('GM transport fallback retains Range, rejects 200 and truncated 206', async
     assert.equal((await request('bytes=2-4')).byteLength, 3);
 });
 
+test('media processing reads fetch bodies with a hard byte cap', async () => {
+    const body = new ReadableStream({
+        start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+            controller.enqueue(new Uint8Array([4, 5]));
+            controller.close();
+        }
+    });
+    const a = load({ fetch: async () => new Response(body) });
+    await assert.rejects(
+        a.requestMedia('https://cdn.test/large.mp4', '', new AbortController().signal, false, 4),
+        /超过 1 MiB/
+    );
+    const exact = load({ fetch: async () => new Response('abc') });
+    assert.equal((await exact.requestMedia('https://cdn.test/small.mp4', '', new AbortController().signal, false, 3)).byteLength, 3);
+
+    let gmAborted = 0;
+    const gm = load({ GM_xmlhttpRequest(options) {
+        setImmediate(() => options.onprogress({ loaded: 5 }));
+        return { abort() { gmAborted++; } };
+    } });
+    await assert.rejects(
+        gm.requestMedia('https://cdn.test/large.mp4', '', new AbortController().signal, false, 4),
+        /超过 1 MiB/
+    );
+    assert.equal(gmAborted, 1);
+});
+
 test('real AES-CBC, ordered bounded concurrency, one key fetch/import per download', async () => {
     const raw = webcrypto.getRandomValues(new Uint8Array(16));
     const key = await webcrypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['encrypt']);
@@ -407,4 +435,189 @@ test('player layout computes exact pixel sizes without CSS var/dvh dependencies'
         assert.ok(cover.dialogW <= 860 && cover.dialogW <= vpW && cover.dialogH <= vpH);
         assert.ok(cover.videoW >= contain.videoW && cover.videoH >= contain.videoH);
     }
+});
+
+test('X animated_gif detection, in-browser export guards, and non-overwriting output filenames', () => {
+    const a = load();
+    assert.equal(a.isTwitterAnimatedGifUrl('https://video.twimg.com/tweet_video/HZvEFiIbcAAM9cO.mp4'), true);
+    assert.equal(a.isTwitterAnimatedGifUrl('https://video.twimg.com/tweet_video/HZvEFiIbcAAM9cO.mp4?tag=12'), true);
+    assert.equal(a.isTwitterAnimatedGifUrl('https://video.twimg.com/ext_tw_video/123/pu/vid/720x720/a.mp4'), false);
+    assert.equal(a.isTwitterAnimatedGifUrl('https://pbs.twimg.com/tweet_video_thumb/HZvEFiIbcAAM9cO.jpg'), false);
+    assert.equal(a.isTwitterAnimatedGifUrl('https://cdn.test/tweet_video/fake.mp4'), false);
+
+    const gifItem = a.upsertResource({ url: 'https://video.twimg.com/tweet_video/HZvEFiIbcAAM9cO.mp4' });
+    assert.equal(gifItem.twitterGif, true);
+    assert.equal(a.canProcessMp4InBrowser(gifItem), true);
+    assert.equal(a.canExportGifInBrowser(gifItem), true);
+    assert.equal(a.processedOutputFilename(gifItem, 'gif', true), 'HZvEFiIbcAAM9cO.gif');
+    assert.equal(a.processedOutputFilename(gifItem, 'trim-mp4', true), 'HZvEFiIbcAAM9cO-trimmed.mp4');
+    assert.equal(a.processedOutputFilename(gifItem, 'trim-mp4', false), 'HZvEFiIbcAAM9cO-untrimmed.mp4');
+
+    const regularMp4 = a.upsertResource({ url: 'https://cdn.test/movie.mp4', duration: 120 });
+    assert.equal(regularMp4.twitterGif, false);
+    assert.equal(a.canProcessMp4InBrowser(regularMp4), true);
+    assert.equal(a.canExportGifInBrowser(regularMp4), false);
+
+    const shortMp4 = a.upsertResource({ url: 'https://cdn.test/short.mp4', duration: 5 });
+    assert.equal(a.canExportGifInBrowser(shortMp4), true);
+
+    gifItem.drm = true;
+    assert.equal(a.canProcessMp4InBrowser(gifItem), false);
+    assert.equal(a.canExportGifInBrowser(gifItem), false);
+    gifItem.drm = false;
+    gifItem.live = true;
+    assert.equal(a.canProcessMp4InBrowser(gifItem), false);
+    gifItem.live = false;
+    gifItem.processState = 'detecting';
+    assert.equal(a.canProcessMp4InBrowser(gifItem), false);
+});
+
+test('crop detector matches FFmpeg cropdetect(limit=24, round=2) and guards dark/multi-frame scenes', () => {
+    const a = load();
+    // Case 1: top row dark (Y=17 <= 24), row 1 transition (Y=30 > 24), rest bright (Y=50) -> round=2 crops y=2, h=338
+    const d1 = a.createCropDetector(320, 340, 24, 2);
+    const y1 = new Uint8Array(320 * 340).fill(50);
+    y1.fill(17, 0, 320);
+    y1.fill(30, 320, 640);
+    d1.updateFromLuma(y1, 320, 0);
+    assert.deepEqual({ ...d1.finish() }, { x: 0, y: 2, w: 320, h: 338, cropped: true });
+
+    // Case 2: rightmost column dark (334x320, col 333 Y=20 <= 24) -> round=2 crops w=332
+    const d2 = a.createCropDetector(334, 320, 24, 2);
+    const y2 = new Uint8Array(334 * 320).fill(70);
+    for (let r = 0; r < 320; r++) y2[r * 334 + 333] = 20;
+    d2.updateFromLuma(y2, 334, 0);
+    assert.deepEqual({ ...d2.finish() }, { x: 0, y: 0, w: 332, h: 320, cropped: true });
+
+    // Case 3: clean borderless frame -> no crop
+    const d3 = a.createCropDetector(320, 320, 24, 2);
+    d3.updateFromLuma(new Uint8Array(320 * 320).fill(90), 320, 0);
+    assert.deepEqual({ ...d3.finish() }, { x: 0, y: 0, w: 320, h: 320, cropped: false });
+
+    // Case 4: multi-frame union prevents false crop when later frame has bright top rows
+    const d4 = a.createCropDetector(64, 64, 24, 2);
+    const darkTop = new Uint8Array(64 * 64).fill(80);
+    darkTop.fill(16, 0, 64 * 8);
+    d4.updateFromLuma(darkTop, 64, 0);
+    d4.updateFromLuma(new Uint8Array(64 * 64).fill(80), 64, 0);
+    assert.deepEqual({ ...d4.finish() }, { x: 0, y: 0, w: 64, h: 64, cropped: false });
+
+    // Case 5: all-black frame safety guard refuses cropping everything away
+    const d5 = a.createCropDetector(64, 64, 24, 2);
+    d5.updateFromLuma(new Uint8Array(64 * 64).fill(16), 64, 0);
+    assert.deepEqual({ ...d5.finish() }, { x: 0, y: 0, w: 64, h: 64, cropped: false });
+});
+
+test('pure-JS MP4 muxer + demuxer roundtrip (with passthrough audio) and GIF89a encoder', async () => {
+    const a = load();
+    const fakeAvcC = Uint8Array.from([1, 0x4d, 0x40, 0x15, 0xff, 0xe1, 0, 4, 0x67, 0x4d, 0x40, 0x15, 1, 0, 2, 0x68, 0xee]);
+    const chunks = [
+        { data: Uint8Array.from([0, 0, 0, 2, 0x65, 0x88]), durationTicks: 7, isKey: true },
+        { data: Uint8Array.from([0, 0, 0, 2, 0x41, 0x9a]), durationTicks: 6, isKey: false }
+    ];
+    const muxed = a.buildMp4Mux({ width: 320, height: 338, timescale: 100, videoChunks: chunks, avcC: fakeAvcC });
+    assert.equal(Buffer.from(muxed.subarray(4, 8)).toString('ascii'), 'ftyp');
+    const moovPos = Buffer.from(muxed).indexOf('moov');
+    const mdatPos = Buffer.from(muxed).indexOf('mdat');
+    assert.ok(moovPos > 0 && mdatPos > moovPos, 'expected +faststart moov before mdat');
+
+    const parsed = a.parseMp4Tracks(muxed);
+    assert.equal(parsed.tracks.length, 1);
+    const v = parsed.tracks[0];
+    assert.equal(v.handler, 'vide');
+    assert.equal(v.width, 320);
+    assert.equal(v.height, 338);
+    assert.equal(v.codec, 'avc1.4d4015');
+    assert.equal(v.samples.length, 2);
+    assert.deepEqual(Array.from(v.samples, s => s.duration), [7, 6]);
+    assert.deepEqual(Array.from(v.samples, s => s.isKey), [true, false]);
+
+    // Encode a 2-frame 16x16 GIF89a and verify headers, NETSCAPE2.0 loop, PAR=49, and trailer 0x3B
+    const f1 = new Uint8Array(16 * 16 * 4);
+    const f2 = new Uint8Array(16 * 16 * 4);
+    for (let i = 0; i < 16 * 16; i++) {
+        f1[i * 4] = 220; f1[i * 4 + 1] = 80; f1[i * 4 + 2] = 40; f1[i * 4 + 3] = 255;
+        f2[i * 4] = 40; f2[i * 4 + 1] = 160; f2[i * 4 + 2] = 220; f2[i * 4 + 3] = 255;
+    }
+    const gif = await a.encodeAnimatedGif([f1, f2], 16, 16, [7, 6]);
+    assert.equal(Buffer.from(gif.subarray(0, 6)).toString('ascii'), 'GIF89a');
+    assert.equal(gif[6] | (gif[7] << 8), 16);
+    assert.equal(gif[8] | (gif[9] << 8), 16);
+    assert.equal(gif[12], 49);
+    assert.ok(Buffer.from(gif).includes(Buffer.from('NETSCAPE2.0')), 'missing infinite loop extension');
+    assert.equal(gif[gif.length - 1], 0x3b);
+});
+
+test('MP4 table counts and GIF frame budgets fail closed on malformed or oversized inputs', async () => {
+    const a = load();
+    const fakeAvcC = Uint8Array.from([1, 0x4d, 0x40, 0x15, 0xff, 0xe1, 0, 4, 0x67, 0x4d, 0x40, 0x15, 1, 0, 2, 0x68, 0xee]);
+    const muxed = a.buildMp4Mux({
+        width: 16, height: 16, timescale: 100, avcC: fakeAvcC,
+        videoChunks: [{ data: Uint8Array.from([0, 0, 0, 2, 0x65, 0x88]), durationTicks: 7, isKey: true }]
+    });
+
+    const badStsz = new Uint8Array(muxed);
+    const stszType = Buffer.from(badStsz).indexOf('stsz');
+    assert.ok(stszType >= 0);
+    new DataView(badStsz.buffer).setUint32(stszType + 12, 0xffffffff, false);
+    assert.throws(() => a.parseMp4Tracks(badStsz), /样本总数过多/);
+
+    const badStco = new Uint8Array(muxed);
+    const stcoType = Buffer.from(badStco).indexOf('stco');
+    assert.ok(stcoType >= 0);
+    new DataView(badStco.buffer).setUint32(stcoType + 8, 0xffffffff, false);
+    assert.throws(() => a.parseMp4Tracks(badStco), /条目过多/);
+
+    const badStsc = new Uint8Array(muxed);
+    const stscType = Buffer.from(badStsc).indexOf('stsc');
+    assert.ok(stscType >= 0);
+    new DataView(badStsc.buffer).setUint32(stscType + 16, 0, false);
+    assert.throws(() => a.parseMp4Tracks(badStsc), /stsc 条目无效/);
+
+    assert.throws(() => a.parseMp4Tracks(muxed, { maxSamples: 0, maxVideoSamples: 0 }), /样本总数过多/);
+
+    const nonSquareSar = new Uint8Array(muxed);
+    const paspType = Buffer.from(nonSquareSar).indexOf('pasp');
+    assert.ok(paspType >= 0);
+    new DataView(nonSquareSar.buffer).setUint32(paspType + 4, 2, false);
+    assert.equal(a.parseMp4Tracks(nonSquareSar).tracks[0].sarWidth, 2);
+
+    const manyBoxes = new Uint8Array(100_001 * 8);
+    const boxView = new DataView(manyBoxes.buffer);
+    for (let i = 0; i < 100_001; i++) {
+        boxView.setUint32(i * 8, 8, false);
+        manyBoxes.set([0x66, 0x72, 0x65, 0x65], i * 8 + 4);
+    }
+    assert.throws(() => a.parseMp4Tracks(manyBoxes), /box 数量过多/);
+
+    await assert.rejects(a.encodeAnimatedGif([new Uint8Array(4)], 65536, 16, [7]), /65535/);
+    await assert.rejects(a.encodeAnimatedGif([new Uint8Array(4), new Uint8Array(4)], 5000, 5000, [7, 7]), /Mi 像素上限/);
+});
+
+test('presentation timing follows PTS deltas for VFR and B-frame reordering', () => {
+    const a = load();
+    const track = {
+        duration: 40,
+        samples: [
+            { pts: 0, dts: 0, duration: 10 },
+            { pts: 30, dts: 10, duration: 10 },
+            { pts: 10, dts: 20, duration: 10 }
+        ]
+    };
+    assert.deepEqual(
+        Array.from(a.createPresentationSamples(track), sample => [sample.pts, sample.presentationDuration]),
+        [[0, 10], [10, 20], [30, 10]]
+    );
+});
+
+test('browser MP4 export rejects unsupported SAR, transforms and audio edit lists', () => {
+    const a = load();
+    const identity = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+    assert.doesNotThrow(() => a.assertSupportedVideoMetadata({ sarWidth: 1, sarHeight: 1, matrix: identity }));
+    assert.throws(() => a.assertSupportedVideoMetadata({ sarWidth: 2, sarHeight: 1, matrix: identity }), /非 1:1/);
+    assert.throws(() => a.assertSupportedVideoMetadata({ sarWidth: 1, sarHeight: 1, matrix: [0, 0x10000, 0, 0, 0, 0x10000, 0, 0, 0] }), /旋转/);
+    assert.throws(() => a.assertSupportedVideoMetadata(
+        { sarWidth: 1, sarHeight: 1, matrix: identity },
+        { hasEditList: true }
+    ), /priming/);
 });

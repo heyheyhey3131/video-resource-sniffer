@@ -36,7 +36,7 @@ Via 开启自动更新后无需手动操作；Tampermonkey 默认检查间隔为
 ## 使用
 
 - 悬浮按钮显示数量徽标，点击打开面板
-- `下载视频`（可解密 HLS）/ `保存视频` / `在线播放` / `适配外部播放器` / `自动去黑边` / `外部下载` / `复制 FFmpeg` / `复制 N_m3u8DL` / `解析清单` / `打开` / `复制链接`
+- `下载 GIF`（X GIF 主按钮 / 短 MP4，浏览器内自动检边去黑边并导出动画 GIF89a）/ `去黑边 MP4`（浏览器内自动检边并重编码导出无黑边 MP4）/ `下载`（原始字节直链）/ `下载视频`（可解密 HLS）/ `保存视频` / `保存结果` / `在线播放` / `适配外部播放器` / `自动去黑边`（本地 FFmpeg 命令兜底）/ `外部下载` / `复制 FFmpeg` / `复制 N_m3u8DL` / `解析清单` / `打开` / `复制链接`
 - 无法解析时查看错误信息；不支持 DRM、SAMPLE-AES 或非 identity 密钥格式，不提供绕过保护的功能。
 
 ### 预览黑边与播放器路径边界（v1.2.7）
@@ -62,9 +62,44 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
 
 **本地实测**：在 Edge 159 中填写两组尺寸，执行从剪贴板读回的命令（FFmpeg 9.0.2）。两份输出分别为 552×428、544×408，均为 3.52 秒、88 帧、SAR 1:1。逐帧检查左右各 4 列，均未检出黑列（单列至少 98% 的像素亮度 Y ≤ 24 判黑）。导出前后原件 SHA-256 一致。
 
-### 自动去黑边（v1.2.8）
+### 浏览器内直下：去黑边 MP4 与 X GIF 动画导出（v1.2.9）
 
-部分视频源帧本身自带窄黑边（例如录制或裁剪偏移导致的顶部/四周固定暗条）。由于脚本下载阶段始终保留源站原始字节、不做自动转码，这类源帧固有黑边会原样保留在已下载的 MP4 中；而外部播放器因画面比例不一致产生的留空仍由外部播放器自身控制，需在对应播放器内切换缩放/铺满或使用「适配外部播放器」。
+针对用户反馈的“脚本下载 MP4 有黑边，而通过 TapDL Twitter GIF Downloader 下载同一 X 帖子无黑边”问题，v1.2.9 通过真实浏览器抓包与逐字节/逐像素实测还原了 TapDL 的真实链路，并将去黑边与动画 GIF 导出直接重构进脚本浏览器端，用户点击即可直接保存结果，无需再手动复制运行外部 FFmpeg 命令：
+
+#### 1. TapDL 真实下载链路与根因实测（目标帖子 `2133514538620465587`）
+
+在 Edge 中打开 `https://www.tapdl.com/twitter-gif-downloader/` 并提交 `https://x.com/handz18/status/2133514538620465587?a=a9WfsGNYqZQVMthaV0s&s=19`，完整抓包结果如下：
+
+- **接口调用**：`POST https://www.tapdl.com/wp-json/svd/v1/fetch`，请求体 `{"url":"...","lang":"en","tool":"twittergif"}`，返回 3 条条目，每条提供两个令牌代理端点 `GET /wp-json/svd/v1/download?t=...`：
+  - **次按钮 `Video`（MP4）**：响应头带 `x-svd-via: nginx`、`x-tw-cdn: CF`、`x-served-by: t4_a`、`last-modified: Thu, 17 Dec 2026 10:45:37 GMT`，实质是 Nginx 直接透传 X 源站 `video.twimg.com/tweet_video/*.mp4` 原始字节。三条 MP4 与 X 公开接口（`fxtwitter`/`vxtwitter`/`cdn.syndication.twimg.com`）及本脚本直链下载**逐字节完全一致**：
+    - 第 1 条（`HZvEFiIbcAAM9cO.mp4`）：`111,979` B，SHA-256 `dce3bfd4c9457bbe02b1d31efc53cd57385f15e634d285a4e9d9daae7bbfcac5`，`320×340`、`73` 帧、`4.87s`，`cropdetect=320:338:0:2`（顶部 `y=0` 均值 `Y=16.95`）；
+    - 第 2 条（`HZvEFiFbAAApBFW.mp4`）：`86,993` B，SHA-256 `081e04d245fa8cc539465cf091aaa9e896d7a11fbdea872326196e70324d797a`，`320×320`、`69` 帧、`4.59s`，`cropdetect=320:320:0:0`（无黑边）；
+    - 第 3 条（`HZvEFiIb0AAo3J-.mp4`）：`53,801` B，SHA-256 `4ffe5293765515e11dc3758243dcbcb85971aba40241c1eed4ce2192014453a7`，`334×320`、`72` 帧、`4.79s`，`cropdetect=332:320:0:0`（右侧 `x=333` 列均值 `Y=20.61`）。
+  - **主按钮 `Download GIF`（`.gif`）**：前端 `svd.js` 在 `twittergif` 页面将 `ext: "gif"` 置为主按钮；服务端由 PHP（`x-runcache-type: PHP`、`content-type: image/gif`、`transfer-encoding: chunked`）即时把同一条 MP4 转码为动画 `GIF89a`（`NETSCAPE2.0` 无限循环、256 色调色板、`PAR=49`）。实测第 1 条 `twitter-2133514447830609920.gif` 为 `4,215,027` B、`320×340`、`72` 帧、`4.80s`，**并未裁去源帧顶黑边**（`cropdetect=320:338:0:2`，`y=0` 行平均 `Y=17.65`、RGB `[2.42, 1.65, 2.80]`）。
+- **根因结论**：X 对每条 `animated_gif` 仅托管唯一的 `tweet_video/*.mp4`，不存在无黑边备用 CDN 或分辨率变体；TapDL 之所以在用户侧看起来“没有黑边”，核心原因是 `/twitter-gif-downloader/` 主按钮默认导出**动画 `.gif` 图片**，在手机相册、图片查看器或聊天应用中按原画幅直接呈现，避免了视频播放器对 `320×340` 施加黑底留空，但 TapDL 本身仍残留源帧顶部 2 px 暗边。
+
+#### 2. v1.2.9 新下载行为与实现
+
+- **识别 `X GIF`**：嗅探到 `https://video.twimg.com/tweet_video/*.mp4` 时标记 `X GIF` 徽标，提供三项独立按钮：`下载 GIF`（主按钮）、`去黑边 MP4` 与原始 `下载`（字节级保留原件）。普通 MP4 与已合并的 HLS MP4 同样提供 `去黑边 MP4`（时长 ≤20 秒的短 MP4 也提供 `下载 GIF`）。
+- **浏览器内全帧 `cropdetect` + 无偏色裁切**：纯 JS 解析 ISO BMFF（兼容标准 MP4 与 fMP4 `moof/trun`），使用 WebCodecs `VideoDecoder` 以 O(1) 帧缓冲逐帧流式扫描全部帧的原始 Y 平面（等价 `cropdetect=limit=24:round=2:reset=0`，避免移动端 MediaCodec 缓冲池阻塞）；按 PTS 增量计算 VFR/B-frame 的展示帧时长，避免沿用解码顺序的 `stts` 造成帧时序漂移。
+  - **去黑边 MP4**：若未检出固定黑边（如第 2 条 `320×320`），跳过重编码直接保存原始字节，另存为 `原名-untrimmed.mp4` 以避免覆盖本地同名文件；若检出固定黑边（如第 1 条 `320×340 → 320×338`，第 3 条 `334×320 → 332×320`），直接在原生 `I420/NV12` YUV 平面裁切（保留 `yuv420p` 与 TV 亮度范围，无 RGB 往返偏色），经 WebCodecs `VideoEncoder` 编码为 H.264 并纯 JS 封装 `+faststart` MP4（保留原始帧率/时长、SAR `1:1` 与原音轨直拷），另存为 `原名-trimmed.mp4`。
+  - **下载 GIF**：先自动执行全帧去黑边，再用纯 JS 中位切分 256 色调色板 + 2×2 Bayer 轻微抖动 + 哈希表 LZW 编码为标准 `GIF89a`（`NETSCAPE2.0` 无限循环、`PAR=49`），另存为 `原名.gif`；在无 WebCodecs 的旧浏览器中自动降级为 `<video>` seek + `<canvas>` 采样。Via/移动端保存后支持系统分享（`navigator.share`）与 `保存结果` 按钮。
+- **透明与边界**：状态栏与 Toast 明确告知原/新尺寸、裁切坐标、帧数、有损重编码/256 色转码及“原件保留不变”，绝不静默覆盖原件；DRM/直播拒绝处理；MP4 输入/输出上限 64 MiB，GIF 输入上限 32 MiB、300 帧、32 Mi 像素且输出上限 64 MiB。非 1:1 SAR、旋转/变换矩阵或含编辑列表/priming 的音轨不使用浏览器内 MP4 重封装，避免改变显示比例或时间轴；超过限制或浏览器不支持 H.264 `VideoEncoder` 时，仍可使用「自动去黑边」本地 FFmpeg 命令兜底。
+
+#### 3. 浏览器内直下实测对比（Edge 159，`2133514538620465587`）
+
+| 样本 / 路径 | 格式与编码 | 尺寸（SAR / DAR） | 帧数 / 时长 | `cropdetect` | 顶/右首边亮度（Y） |
+| --- | --- | --- | --- | --- | --- |
+| X 源站 / 本脚本「下载」 / TapDL `Video` | MP4 `h264` `yuv420p` | `320×340` (`1:1` / `16:17`) | `73` 帧 / `4.87s` | `320:338:0:2` | 顶行 `16.95`（暗边） |
+| TapDL 主按钮 `Download GIF` | `GIF89a` `image/gif` | `320×340` (`1:1` / `16:17`) | `72` 帧 / `4.80s` | `320:338:0:2` | 顶行 `17.65`（仍含暗边） |
+| 本脚本 v1.2.9「去黑边 MP4」（条目 1） | MP4 `h264` `yuv420p` | `320×338` (`1:1` / `160:169`) | `73` 帧 / `4.87s` | `320:338:0:0` | 顶行 `43.77`（`0/73` 暗帧） |
+| 本脚本 v1.2.9「下载 GIF」（条目 1） | `GIF89a` `image/gif` | `320×338` (`1:1` / `160:169`) | `73` 帧 / `4.87s` | `320:338:0:0` | 顶行 `42.76`（`0/73` 暗帧） |
+| 本脚本 v1.2.9「去黑边 MP4」（条目 2） | MP4 原件字节直出 | `320×320` (`1:1` / `1:1`) | `69` 帧 / `4.59s` | `320:320:0:0` | 字节与源站完全一致 |
+| 本脚本 v1.2.9「去黑边 MP4」（条目 3） | MP4 `h264` `yuv420p` | `332×320` (`1:1` / `83:80`) | `72` 帧 / `4.79s` | `332:320:0:0` | 右列 `82.86`（`0/72` 暗帧） |
+
+### 自动去黑边 · 本地 FFmpeg 兜底（v1.2.8 保留）
+
+部分视频源帧本身自带窄黑边（例如录制或裁剪偏移导致的顶部/四周固定暗条）。由于脚本的原始下载路径始终保留源站字节、不做自动转码，这类源帧固有黑边会原样保留在原始下载的 MP4 中；而外部播放器因画面比例不一致产生的留空仍由外部播放器自身控制，需在对应播放器内切换缩放/铺满或使用「适配外部播放器」。
 
 **仅当你确认黑边来自视频源文件本身，并且接受重编码与边缘裁切时才使用。**
 
@@ -104,11 +139,12 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
 
 ## 验证
 
-Node 24，在仓库根目录运行。离线测试无需安装依赖；基准和旧版浏览器对比需要 Git 提交 `7b29773`。可选网络验证需要 curl、FFmpeg/ffprobe、可由 Node 加载的 `puppeteer-core` 及 Edge（其他 Chromium 可设 `BROWSER` 指向可执行文件）。测试不读取现有浏览器配置，媒体和报告仅保存在被忽略的 `tests/.local/`。
+Node 24，在仓库根目录运行。单元测试无需安装依赖；基准和旧版浏览器对比需要 Git 提交 `7b29773`。TapDL、播放器与本地 FFmpeg 回归需要 FFmpeg/ffprobe、可由 Node 加载的 `puppeteer-core` 及 Edge（其他 Chromium 可设 `BROWSER` 指向可执行文件），可选网络验证还需要 curl。测试不读取现有浏览器配置，媒体和报告仅保存在 `tests/.local/`。
 
 ```powershell
 node --check 视频资源嗅探下载.user.js
 node --test tests/sniffer.test.cjs
+node tests/tapdl-regression.cjs
 node tests/player-regression.cjs
 node tests/trim-regression.cjs
 node tests/bench.cjs
@@ -130,6 +166,7 @@ node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
 
 ## 版本
 
+- `1.2.9` - 抓包复现并对比 TapDL 真实下载链路后，将去黑边与 X GIF 动画导出重构进脚本浏览器端：嗅探识别 `video.twimg.com/tweet_video/*.mp4` 为 `X GIF`，一键在浏览器内完成全帧 `cropdetect(limit=24, round=2)` 检测、原生 `I420/NV12` YUV 无偏色裁切 + WebCodecs H.264 `+faststart` MP4 封装（无黑边样本自动跳过重编码直出原件）及纯 JS 256 色 LZW `GIF89a` 导出（支持无 WebCodecs 降级与 Via 系统分享），始终保留原件且透明披露尺寸与有损变更；新增 TapDL 样本对比与浏览器直下回归测试 `tests/tapdl-regression.cjs`。
 - `1.2.8` - 新增可选的「自动去黑边」本地 FFmpeg 导出（提供 PowerShell 与 bash/Termux 两个安全纯本地版本），先以 `cropdetect=limit=24:round=2:reset=0` 检测再按最后一次裁切区域重编码另存 `-trimmed.mp4`，`-n` 禁止覆盖并始终保留原件；补充目标 X 样本实测与回归测试。
 - `1.2.7` - 内置播放器改为 JS 按真实 `videoWidth/videoHeight` 与可用视口像素直接计算尺寸，移除 `--vrd-ratio`/`dvh`/`calc(var())` 布局依赖，修复旧 WebView 横向黑边、长标题撑宽与横屏底部裁切；新增「原始比例 / 填充画面」预览切换并补充旧 WebView 像素回归测试。
 - `1.2.6` - 新增可选的「适配外部播放器」，按指定播放区域生成本地 FFmpeg 居中裁切命令，另存 MP4，保留原件。

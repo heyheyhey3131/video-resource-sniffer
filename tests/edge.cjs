@@ -4,7 +4,20 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: wait } = require('node:timers/promises');
-const puppeteer = require('puppeteer-core');
+
+function loadPuppeteer() {
+    const candidates = [
+        process.cwd(),
+        path.join(process.env.APPDATA || '', 'npm', 'node_modules'),
+        path.join(process.env.APPDATA || '', 'npm', 'node_modules', 'md-to-pdf', 'node_modules')
+    ].filter(Boolean);
+    for (const dir of candidates) {
+        try { return require(require.resolve('puppeteer-core', { paths: [dir] })); } catch (_) {}
+    }
+    return require('puppeteer-core');
+}
+
+const puppeteer = loadPuppeteer();
 const { dir, media, sha256 } = require('./media.cjs');
 
 const file = '视频资源嗅探下载.user.js';
