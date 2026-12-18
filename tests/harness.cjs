@@ -21,7 +21,7 @@ function load(overrides = {}, baseline = false) {
         parseHlsManifest, createHlsDownloadPlan, canDownloadHlsVideo, parseAesIv,
         unwrapImageSegment, requestManifest, clearAllResources, downloadHlsVideo,
         cancelHlsDownload, releasePreparedDownload, installFetchHook, installXhrHook,
-        ${baseline ? '' : 'compareResources, requestMedia, streamHlsParts, safeReferrer, readResponseTextLimited, createFitExport, computePlayerLayout, createUiStyles,'}
+        ${baseline ? '' : 'compareResources, requestMedia, streamHlsParts, safeReferrer, readResponseTextLimited, fitInputName, createFitExport, createTrimExport, computePlayerLayout, createUiStyles,'}
     };`;
     const boot = '    installMessageBridge();';
     if (!source.includes(boot)) throw Error('Userscript bootstrap changed');

@@ -23,6 +23,96 @@ test('player fit is opt-in, local-only and never embeds URL or shell syntax', ()
     assert.equal(a.createFitExport(item, 552, 428), null);
 });
 
+test('auto trim export is opt-in, local-only, supports PowerShell and bash, and blocks unsafe/protected inputs', async () => {
+    const a = load({ fetch: async () => new Response('part') });
+    const item = a.upsertResource({
+        url: 'https://video.twimg.com/tweet_video/HZvEFiIbcAAM9cO.mp4?token=SECRET_TOKEN&sig=123',
+        referrer: 'https://x.com/handz18/status/2133514538620465587?a=SECRET_REF'
+    });
+
+    for (const shell of ['powershell', 'bash']) {
+        const plan = a.createTrimExport(item, shell);
+        assert.ok(plan, `expected trim plan for ${shell}`);
+        assert.equal(plan.input, 'HZvEFiIbcAAM9cO.mp4');
+        assert.equal(plan.output, 'HZvEFiIbcAAM9cO-trimmed.mp4');
+        assert.equal(plan.shell, shell);
+        assert.match(plan.command, /cropdetect=limit=24:round=2:reset=0/);
+        assert.match(plan.command, /crop=/);
+        assert.match(plan.command, / -n -i /);
+        assert.match(plan.command, /libx264/);
+        assert.match(plan.command, /HZvEFiIbcAAM9cO-trimmed\.mp4/);
+        assert.doesNotMatch(plan.command, /https?:|video\.twimg\.com|SECRET_TOKEN|SECRET_REF|Referer|sig=123/i);
+    }
+    assert.equal(a.createTrimExport(item).shell, 'powershell');
+    for (const badShell of ['', 'cmd', 'pwsh', 'bash;rm']) assert.equal(a.createTrimExport(item, badShell), null);
+
+    // Chinese filename with spaces and hyphens
+    item.filename = '新年烟花 01-测试.mp4';
+    for (const shell of ['powershell', 'bash']) {
+        const cn = a.createTrimExport(item, shell);
+        assert.equal(cn.input, '新年烟花 01-测试.mp4');
+        assert.equal(cn.output, '新年烟花 01-测试-trimmed.mp4');
+        assert.match(cn.command, /新年烟花 01-测试\.mp4/);
+        assert.match(cn.command, /新年烟花 01-测试-trimmed\.mp4/);
+    }
+
+    // Dangerous filenames must fall back to safe input.mp4 without leaking payloads
+    for (const dangerous of ['$(whoami)%var%`id`.mp4', "a';rm -rf /.mp4", '../escape.mp4', '-leading.mp4', '.hidden.mp4']) {
+        item.filename = dangerous;
+        for (const shell of ['powershell', 'bash']) {
+            const safe = a.createTrimExport(item, shell);
+            assert.equal(safe.input, 'input.mp4');
+            assert.equal(safe.output, 'input-trimmed.mp4');
+            assert.doesNotMatch(safe.command, /whoami|escape|leading|hidden|rm -rf/);
+        }
+    }
+
+    // Protected / live / downloading / non-mp4 / image resources must be rejected
+    item.filename = 'ok.mp4';
+    item.drm = true;
+    assert.equal(a.createTrimExport(item, 'powershell'), null);
+    assert.equal(a.createTrimExport(item, 'bash'), null);
+    item.drm = false;
+    item.live = true;
+    assert.equal(a.createTrimExport(item, 'powershell'), null);
+    item.live = false;
+    item.downloadState = 'downloading';
+    assert.equal(a.createTrimExport(item, 'powershell'), null);
+    item.downloadState = '';
+
+    const webm = a.upsertResource({ url: 'https://cdn.test/clip.webm' });
+    assert.equal(a.createTrimExport(webm, 'powershell'), null);
+    const img = a.upsertResource({ url: 'https://cdn.test/thumb.jpg' });
+    assert.equal(a.createTrimExport(img, 'powershell'), null);
+
+    // Unsaved HLS / master / audio / I-frame must be rejected; saved HLS mp4/ts allowed
+    const master = a.upsertResource({ url: 'https://cdn.test/hls/master.m3u8' });
+    a.parseHlsManifest(master, `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,NAME="aac",URI="audio.m3u8"
+#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=500000,URI="iframe.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360
+main.m3u8`);
+    assert.equal(a.createTrimExport(master, 'powershell'), null);
+    const mainVar = a.resources.get('https://cdn.test/hls/main.m3u8');
+    const audioVar = a.resources.get('https://cdn.test/hls/audio.m3u8');
+    const iframeVar = a.resources.get('https://cdn.test/hls/iframe.m3u8');
+    assert.equal(a.createTrimExport(mainVar, 'powershell'), null);
+    a.parseHlsManifest(mainVar, '#EXTM3U\n' + vod);
+    a.parseHlsManifest(audioVar, '#EXTM3U\n' + vod);
+    a.parseHlsManifest(iframeVar, '#EXTM3U\n' + vod);
+    assert.equal(a.createTrimExport(mainVar, 'powershell'), null);
+    await a.downloadHlsVideo(mainVar);
+    await a.downloadHlsVideo(audioVar);
+    await a.downloadHlsVideo(iframeVar);
+    const savedTs = a.createTrimExport(mainVar, 'powershell');
+    assert.equal(savedTs.input, 'main.ts');
+    assert.equal(savedTs.output, 'main-trimmed.mp4');
+    assert.equal(a.createTrimExport(audioVar, 'powershell'), null);
+    assert.equal(a.createTrimExport(iframeVar, 'powershell'), null);
+    a.releasePreparedDownload(mainVar);
+    assert.equal(a.createTrimExport(mainVar, 'powershell'), null);
+});
+
 test('X HLS variants require a saved video, never a master, audio rendition or protected stream', async () => {
     const a = load({ fetch: async () => new Response('part') });
     for (const type of ['ext_tw_video', 'amplify_video']) {

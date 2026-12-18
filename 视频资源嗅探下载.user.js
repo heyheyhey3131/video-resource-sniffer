@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.7
-// @description  嗅探并下载视频，支持原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
+// @version      1.2.8
+// @description  嗅探并下载视频，支持原比例/填充预览、可选本地去黑边/外部播放器适配导出与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
 // @homepage     https://github.com/heyheyhey3131/video-resource-sniffer
@@ -1614,7 +1614,7 @@
             .vrd-error { color: #fca5a5; }
             .vrd-download-status { margin: 9px 0 0; padding: 8px 10px; border: 1px solid rgba(184,255,90,.22); border-radius: 9px; color: #dff7c2; background: rgba(184,255,90,.07); font-size: 12px; line-height: 1.45; }
             .vrd-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
-            .vrd-fit { width: min(440px, calc(100vw - 32px)); padding: 18px; overflow: auto; font-size: 14px; line-height: 1.55; }
+            .vrd-fit { width: calc(100vw - 32px); max-width: 440px; width: min(440px, calc(100vw - 32px)); padding: 18px; overflow: auto; font-size: 14px; line-height: 1.55; }
             .vrd-fit p { margin: 10px 0; overflow-wrap: anywhere; }
             .vrd-fit label { display: flex; align-items: center; gap: 6px; }
             .vrd-fit input { width: 6em; padding: 8px; background: #070c1a; color: inherit; border: 1px solid #8291a8; border-radius: 8px; font-size: 16px; }
@@ -1864,7 +1864,9 @@
             if (fitInputName(item)) {
                 const fitButton = actionButton('适配外部播放器');
                 fitButton.addEventListener('click', () => openFitDialog(item));
-                actions.append(fitButton);
+                const trimButton = actionButton('自动去黑边');
+                trimButton.addEventListener('click', () => openTrimDialog(item));
+                actions.append(fitButton, trimButton);
             }
 
             if (item.kind === 'hls' || item.kind === 'dash') {
@@ -2782,16 +2784,74 @@
         return '';
     }
 
+    function safeLocalInputName(item, name) {
+        // Only local basenames, never page URLs, shell expansions or arbitrary arguments.
+        return /^[a-zA-Z0-9_\u4e00-\u9fff][a-zA-Z0-9_. \u4e00-\u9fff-]*\.(mp4|ts)$/i.test(name)
+            ? name : (item.kind === 'hls' && /\.ts$/i.test(name) ? 'input.ts' : 'input.mp4');
+    }
+
     function createFitExport(item, width, height) {
         const name = fitInputName(item);
         if (!name || ![width, height].every(n => Number.isInteger(n) && n >= 16 && n <= 4096 && n % 2 === 0)) return null;
-        // Only local basenames, never page URLs, shell expansions or arbitrary arguments.
-        const input = /^[a-zA-Z0-9_\u4e00-\u9fff][a-zA-Z0-9_. \u4e00-\u9fff-]*\.(mp4|ts)$/i.test(name)
-            ? name : (item.kind === 'hls' && /\.ts$/i.test(name) ? 'input.ts' : 'input.mp4');
+        const input = safeLocalInputName(item, name);
         const output = `${input.replace(/\.\w+$/, '')}-fit-${width}x${height}.mp4`;
         const filter = `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2:reset_sar=1,crop=${width}:${height}`;
         const command = `ffmpeg -n -i "./${input}" -map 0:V:0 -map "0:a?" -vf "${filter}" -c:v libx264 -crf 16 -pix_fmt yuv420p -fps_mode passthrough -c:a copy -movflags +faststart "./${output}"`;
         return { input, command };
+    }
+
+    function createTrimExport(item, shell = 'powershell') {
+        const name = fitInputName(item);
+        if (!name || (shell !== 'powershell' && shell !== 'bash')) return null;
+        const input = safeLocalInputName(item, name);
+        const output = `${input.replace(/\.\w+$/, '')}-trimmed.mp4`;
+        const command = shell === 'bash'
+            ? `IN='./${input}'; OUT='./${output}'; CROP=$(ffmpeg -hide_banner -i "$IN" -vf 'cropdetect=limit=24:round=2:reset=0' -f null - 2>&1 | sed -n 's/.*crop=\\([0-9][0-9]*:[0-9][0-9]*:[0-9][0-9]*:[0-9][0-9]*\\).*/\\1/p' | tail -n 1); if [ -n "$CROP" ]; then ffmpeg -n -i "$IN" -map 0:V:0 -map '0:a?' -vf "crop=$CROP" -c:v libx264 -crf 16 -pix_fmt yuv420p -fps_mode passthrough -c:a copy -movflags +faststart "$OUT"; else echo '未检测到有效裁切区域' >&2; fi`
+            : `$in='./${input}'; $out='./${output}'; $log=(ffmpeg -hide_banner -i $in -vf "cropdetect=limit=24:round=2:reset=0" -f null - 2>&1 | Out-String); $m=[regex]::Matches($log,'crop=(\\d+:\\d+:\\d+:\\d+)'); if($m.Count){$c=$m[$m.Count-1].Groups[1].Value; ffmpeg -n -i $in -map 0:V:0 -map "0:a?" -vf "crop=$c" -c:v libx264 -crf 16 -pix_fmt yuv420p -fps_mode passthrough -c:a copy -movflags +faststart $out}else{Write-Error '未检测到有效裁切区域'}`;
+        return { input, output, shell, command };
+    }
+
+    function openTrimDialog(item) {
+        const name = fitInputName(item);
+        const psPlan = createTrimExport(item, 'powershell');
+        const bashPlan = createTrimExport(item, 'bash');
+        if (!name || !psPlan || !bashPlan) return;
+        const dialog = createElement('dialog', 'vrd-dialog vrd-fit vrd-trim');
+        dialog.setAttribute('closedby', 'any');
+        dialog.setAttribute('aria-label', '自动去黑边');
+        const close = () => {
+            dialog.close?.();
+            dialog.remove();
+        };
+        const actions = createElement('div', 'vrd-actions');
+        const cancel = actionButton('取消');
+        const copyPs = actionButton('复制 PowerShell 命令', true);
+        const copyBash = actionButton('复制 bash/Termux 命令');
+        cancel.addEventListener('click', close);
+        copyPs.addEventListener('click', () => {
+            close();
+            copyText(psPlan.command, '已复制 PowerShell 命令，请在原件目录运行 FFmpeg');
+        });
+        copyBash.addEventListener('click', () => {
+            close();
+            copyText(bashPlan.command, '已复制 bash/Termux 命令，请在原件目录运行 FFmpeg');
+        });
+        actions.append(cancel, copyPs, copyBash);
+        const instructions = createElement('p', '',
+            `先保存原件${psPlan.input === name ? '，确认文件名为' : '并重命名为'} ${psPlan.input}，在该目录运行命令。输出另存为 ${psPlan.output}（-n 禁止覆盖已有文件）。`
+        );
+        dialog.append(
+            createElement('strong', '', '自动去黑边 · 本地 FFmpeg 8+'),
+            createElement('p', '', '仅用于去除视频源帧自带的固定黑边（先以 cropdetect=limit=24:round=2:reset=0 检测，再按最后一次检测结果裁切）。若是外部播放器比例留空，请在对应播放器内切换缩放或改用「适配外部播放器」。'),
+            instructions,
+            createElement('p', '', '视频将经 H.264 有损重编码，耗时耗电；暗场景边缘可能被误裁。音轨如有则直接复制，始终保留并绝不覆盖原件；命令为纯本地脚本，不含页面 URL、Referer 或凭据。'),
+            actions
+        );
+        installDialogLightDismiss(dialog);
+        dialog.addEventListener('close', () => dialog.remove());
+        ui.shadow.append(dialog);
+        if (typeof dialog.showModal === 'function') dialog.showModal();
+        else dialog.setAttribute('open', '');
     }
 
     function openFitDialog(item) {
