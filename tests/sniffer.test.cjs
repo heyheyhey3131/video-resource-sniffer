@@ -634,5 +634,65 @@ test('MP4 export preserves SAR/transforms and only rejects unsupported audio edi
     const track = a.parseMp4Tracks(muxed).tracks[0];
     assert.equal(track.sarWidth, 2);
     assert.equal(track.sarHeight, 1);
+    assert.equal(track.tkhdWidth, 640);
+    assert.equal(track.tkhdHeight, 338);
     assert.deepEqual(Array.from(track.matrix), rotation);
+
+    // Without pasp, parseMp4Tracks recovers SAR from tkhd display dimensions
+    const noPasp = new Uint8Array(muxed);
+    const paspIdx = Buffer.from(noPasp).indexOf('pasp');
+    assert.ok(paspIdx >= 0);
+    noPasp.set([0x66, 0x72, 0x65, 0x65], paspIdx); // rename pasp -> free
+    const noPaspTrack = a.parseMp4Tracks(noPasp).tracks[0];
+    assert.equal(noPaspTrack.sarWidth, 2);
+    assert.equal(noPaspTrack.sarHeight, 1);
+});
+
+test('metadata header uses ASCII percent-encoded update URLs and warns on legacy duplicate instance', async () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const vm = require('node:vm');
+    const source = fs.readFileSync(path.join(__dirname, '..', '视频资源嗅探下载.user.js'), 'utf8');
+    const a = load();
+    const versionMatch = source.match(/^\/\/ @version\s+(\S+)/m);
+    const updateMatch = source.match(/^\/\/ @updateURL\s+(\S+)/m);
+    const downloadMatch = source.match(/^\/\/ @downloadURL\s+(\S+)/m);
+    assert.equal(versionMatch?.[1], a.SCRIPT_VERSION);
+    assert.ok(updateMatch && /^https:\/\/[\x21-\x7e]+$/.test(updateMatch[1]), 'updateURL must be pure ASCII');
+    assert.ok(downloadMatch && /^https:\/\/[\x21-\x7e]+$/.test(downloadMatch[1]), 'downloadURL must be pure ASCII');
+    assert.equal(updateMatch[1], downloadMatch[1]);
+    assert.equal(decodeURI(updateMatch[1]), 'https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/视频资源嗅探下载.user.js');
+
+    // Legacy instance (window.__video_resource_sniffer_v1__ = true) causes new version to log a clear warning
+    const warnings = [];
+    const ctx = {
+        URL, AbortController, ArrayBuffer, Uint8Array, DataView, Blob, TextDecoder,
+        setTimeout, clearTimeout,
+        console: { debug() {}, warn: msg => warnings.push(String(msg)) },
+        document: { title: 'dup' },
+        location: new URL('https://page.test/'),
+        navigator: { userAgent: 'Via' }
+    };
+    ctx.window = ctx.top = ctx.self = ctx;
+    Object.defineProperty(ctx, '__video_resource_sniffer_v1__', { value: true });
+    vm.runInNewContext(source, ctx, { filename: 'dup.user.js' });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /旧版本/);
+    assert.match(warnings[0], new RegExp(`v${a.SCRIPT_VERSION.replace(/\./g, '\\.')}`));
+
+    // Canvas fallback in createCroppedVideoFrame scales crop coordinates to displayWidth/displayHeight
+    const drawCalls = [];
+    const fakeCtx = { drawImage: (...args) => drawCalls.push(args) };
+    const fakeFrame = {
+        format: 'RGBA',
+        codedWidth: 320, codedHeight: 340,
+        visibleRect: { x: 0, y: 0, width: 320, height: 340 },
+        displayWidth: 640, displayHeight: 340,
+        timestamp: 1000, duration: 66000
+    };
+    const aWithFrame = load({ VideoFrame: function MockVideoFrame(src, init) { this.src = src; this.init = init; } });
+    const outFrame = await aWithFrame.createCroppedVideoFrame(fakeFrame, { x: 10, y: 2, w: 300, h: 338 }, 66000, {}, fakeCtx);
+    assert.equal(drawCalls.length, 1);
+    assert.deepEqual(drawCalls[0].slice(1), [20, 2, 600, 338, 0, 0, 300, 338]);
+    assert.equal(outFrame.init.timestamp, 1000);
 });

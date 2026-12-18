@@ -18,16 +18,16 @@
 ## 安装
 
 1. 浏览器安装 Tampermonkey / Violentmonkey / Via 内置脚本管理器
-2. 访问 Raw 链接安装：`https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/视频资源嗅探下载.user.js`
-3. Via：脚本列表 → 右上角 `⋮` → `自动更新` 勾选后，每日按 `updateURL` 检查
+2. 访问 Raw 链接安装：`https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/%E8%A7%86%E9%A2%91%E8%B5%84%E6%BA%90%E5%97%85%E6%8E%A2%E4%B8%8B%E8%BD%BD.user.js`
+3. Via：脚本列表 → 右上角 `⋮` → `自动更新` 勾选后，每日按 `updateURL` 检查；若曾手动导入过旧版，请先停用或删除旧条目再刷新页面，打开面板后可在底部核对当前版本号（如 `v1.2.11`）
 
 ## 自动更新
 
-脚本头已内置：
+脚本头已内置标准 ASCII 百分号编码的更新地址：
 
 ```js
-// @updateURL   https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/视频资源嗅探下载.user.js
-// @downloadURL https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/视频资源嗅探下载.user.js
+// @updateURL   https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/%E8%A7%86%E9%A2%91%E8%B5%84%E6%BA%90%E5%97%85%E6%8E%A2%E4%B8%8B%E8%BD%BD.user.js
+// @downloadURL https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/%E8%A7%86%E9%A2%91%E8%B5%84%E6%BA%90%E5%97%85%E6%8E%A2%E4%B8%8B%E8%BD%BD.user.js
 // @homepage    https://github.com/heyheyhey3131/video-resource-sniffer
 ```
 
@@ -97,9 +97,13 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
 | 本脚本 v1.2.9「去黑边 MP4」（条目 2） | MP4 原件字节直出 | `320×320` (`1:1` / `1:1`) | `69` 帧 / `4.59s` | `320:320:0:0` | 字节与源站完全一致 |
 | 本脚本 v1.2.9「去黑边 MP4」（条目 3） | MP4 `h264` `yuv420p` | `332×320` (`1:1` / `83:80`) | `72` 帧 / `4.79s` | `332:320:0:0` | 右列 `82.86`（`0/72` 暗帧） |
 
-### X GIF 元数据兼容修复（v1.2.10）
+### X GIF 元数据与更新链路修复（v1.2.10 – v1.2.11）
 
-v1.2.9 对非 1:1 SAR 或非单位 `tkhd` 矩阵采取直接拒绝策略，导致部分 X GIF 点击「去黑边 MP4」时报“当前 MP4 使用非 1:1 像素宽高比或旋转/变换矩阵”。v1.2.10 改为在裁切后保留原始 `pasp` 与 `tkhd` 矩阵，不再拒绝这些资源。真实 Edge 回归分别把目标样本改为 `SAR 2:1` 和旋转矩阵，均成功导出 `320×338` MP4，且 ffprobe/解析结果确认元数据保持一致。
+- **v1.2.10**：v1.2.9 对非 1:1 SAR 或非单位 `tkhd` 矩阵采取直接拒绝策略，且在第一遍解码中以 `frame.displayWidth !== origW || frame.displayHeight !== origH` 抛出“当前 MP4 使用非 1:1 像素宽高比，请改用本地 FFmpeg 命令”。v1.2.10 移除 MP4 导出路径中的拒绝并改为保留 `pasp` 与 `tkhd` 矩阵。
+- **v1.2.11**：
+  1. **补齐真实非 1:1 SAR 与 `visibleRect` 导出链路**：支持在无 `pasp` 盒时从 `tkhd` 显示尺寸或解码帧 `displayWidth/displayHeight`（纯 H.264 VUI SAR）恢复原始 SAR；封装 MP4 时同步写入 `pasp` 与按 SAR 换算的 `tkhd` 显示宽高；检边与裁切改用 `frame.visibleRect`（避免硬件解码器宏块对齐填充干扰），并修复非 `I420/NV12` 帧走 Canvas 裁切兜底时未按显示宽高比缩放源坐标的问题。
+  2. **修复更新地址与多实例排查**：`@updateURL`/`@downloadURL` 改为标准 ASCII 百分号编码，避免部分移动浏览器/脚本管理器更新失败或产生重复条目；面板底部展示当前运行版本号（`v1.2.11`），并在检测到旧版重复实例已占坑时输出明确警告。若升级后仍看到“当前 MP4 使用非 1:1 像素宽高比，请改用本地 FFmpeg 命令”，说明页面实际仍在执行旧版 v1.2.9，请删除旧脚本实例并刷新页面后确认面板底部显示 `v1.2.11`。
+  3. **真实 Edge UI 回归**：`tests/metadata-regression.cjs` 升级为完整封闭 Shadow DOM UI 点击「去黑边 MP4」真实下载回归，覆盖普通 X GIF、`pasp` SAR 2:1、完整 FFmpeg SAR 2:1、纯 VUI SAR 2:1 及 90° 旋转矩阵样本，逐一验证下载文件裁切（`320×338`、`cropdetect` 无黑边）、`pasp`/`tkhd`/显示矩阵元数据与旧版重复实例告警。
 
 ### 自动去黑边 · 本地 FFmpeg 兜底（v1.2.8 保留）
 
@@ -171,6 +175,7 @@ node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
 
 ## 版本
 
+- `1.2.11` - 补齐纯 H.264 VUI SAR 与 `tkhd` 显示尺寸保留、基于 `frame.visibleRect` 检边/裁切及非 YUV 帧 Canvas 兜底 SAR 坐标换算；`@updateURL`/`@downloadURL` 改用 ASCII 百分号编码，面板底部显示版本号并检测旧版重复脚本实例；升级 `tests/metadata-regression.cjs` 为真实 Edge UI 下载全链路回归。
 - `1.2.10` - 修复部分 X GIF 因非 1:1 SAR 或 `tkhd` 旋转/变换矩阵而被「去黑边 MP4」拒绝的问题；现在导出会保留原始 `pasp` 与矩阵，新增真实 Edge 元数据回归 `tests/metadata-regression.cjs`。
 - `1.2.9` - 抓包复现并对比 TapDL 真实下载链路后，将去黑边与 X GIF 动画导出重构进脚本浏览器端：嗅探识别 `video.twimg.com/tweet_video/*.mp4` 为 `X GIF`，一键在浏览器内完成全帧 `cropdetect(limit=24, round=2)` 检测、原生 `I420/NV12` YUV 无偏色裁切 + WebCodecs H.264 `+faststart` MP4 封装（无黑边样本自动跳过重编码直出原件）及纯 JS 256 色 LZW `GIF89a` 导出（支持无 WebCodecs 降级与 Via 系统分享），始终保留原件且透明披露尺寸与有损变更；新增 TapDL 样本对比与浏览器直下回归测试 `tests/tapdl-regression.cjs`。
 - `1.2.8` - 新增可选的「自动去黑边」本地 FFmpeg 导出（提供 PowerShell 与 bash/Termux 两个安全纯本地版本），先以 `cropdetect=limit=24:round=2:reset=0` 检测再按最后一次裁切区域重编码另存 `-trimmed.mp4`，`-n` 禁止覆盖并始终保留原件；补充目标 X 样本实测与回归测试。

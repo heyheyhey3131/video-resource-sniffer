@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.10
+// @version      1.2.11
 // @description  嗅探并下载视频，支持浏览器内直接去黑边导出 MP4 与 X GIF 动画导出（免外部命令，保留原件）、原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
 // @homepage     https://github.com/heyheyhey3131/video-resource-sniffer
 // @supportURL   https://github.com/heyheyhey3131/video-resource-sniffer/issues
-// @updateURL    https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/视频资源嗅探下载.user.js
-// @downloadURL  https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/视频资源嗅探下载.user.js
+// @updateURL    https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/%E8%A7%86%E9%A2%91%E8%B5%84%E6%BA%90%E5%97%85%E6%8E%A2%E4%B8%8B%E8%BD%BD.user.js
+// @downloadURL  https://raw.githubusercontent.com/heyheyhey3131/video-resource-sniffer/main/%E8%A7%86%E9%A2%91%E8%B5%84%E6%BA%90%E5%97%85%E6%8E%A2%E4%B8%8B%E8%BD%BD.user.js
 // @match        http://*/*
 // @match        https://*/*
 // @run-at       document-start
@@ -26,6 +26,7 @@
 (() => {
     'use strict';
 
+    const SCRIPT_VERSION = '1.2.11';
     const INSTANCE_KEY = '__video_resource_sniffer_v1__';
     const MESSAGE_KEY = '__video_resource_sniffer_message_v1__';
     const MAX_RESOURCES = 250;
@@ -43,8 +44,16 @@
     const FAB_POSITION_KEY = 'videoResourceSnifferFabPosition';
     const IS_TOP_FRAME = window.top === window.self;
 
-    if (window[INSTANCE_KEY]) return;
-    Object.defineProperty(window, INSTANCE_KEY, { value: true });
+    const existingInstance = window[INSTANCE_KEY];
+    if (existingInstance) {
+        if (existingInstance === true || existingInstance.version !== SCRIPT_VERSION) {
+            const activeLabel = typeof existingInstance === 'object' && existingInstance?.version
+                ? `v${existingInstance.version}` : '旧版本（≤1.2.10）';
+            console.warn(`[视频嗅探] 检测到页面已挂载 ${activeLabel}，当前 v${SCRIPT_VERSION} 已跳过重复运行；请在脚本管理器中停用或删除旧版本后刷新页面。`);
+        }
+        return;
+    }
+    Object.defineProperty(window, INSTANCE_KEY, { value: Object.freeze({ version: SCRIPT_VERSION }) });
 
     const resources = new Map();
     let scannedScripts = new WeakSet();
@@ -1379,6 +1388,7 @@
 
         const host = document.createElement('div');
         host.dataset.videoResourceSniffer = 'true';
+        host.dataset.version = SCRIPT_VERSION;
         host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;display:block!important;pointer-events:none!important;';
         const shadow = host.attachShadow({ mode: 'closed' });
 
@@ -1437,7 +1447,7 @@
         const list = createElement('ul', 'vrd-list');
         list.setAttribute('aria-label', '已发现的视频资源');
 
-        const footer = createElement('footer', 'vrd-footer', '仅下载你有权保存的内容。');
+        const footer = createElement('footer', 'vrd-footer', `仅下载你有权保存的内容。 · v${SCRIPT_VERSION}`);
         const liveRegion = createElement('div', 'vrd-visually-hidden');
         liveRegion.setAttribute('aria-live', 'polite');
         liveRegion.setAttribute('aria-atomic', 'true');
@@ -2965,6 +2975,20 @@
         controller.abort();
     }
 
+    function reducePositiveRatio(num, den) {
+        const a = Math.round(num);
+        const b = Math.round(den);
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) return [1, 1];
+        let x = a;
+        let y = b;
+        while (y !== 0) {
+            const t = x % y;
+            x = y;
+            y = t;
+        }
+        return [Math.max(1, Math.round(a / x)), Math.max(1, Math.round(b / x))];
+    }
+
     function readMp4U32(view, offset) {
         return view.getUint32(offset, false);
     }
@@ -3078,12 +3102,19 @@
 
             let trackId = tracks.length + 1;
             let matrix = null;
+            let tkhdWidth = 0;
+            let tkhdHeight = 0;
             if (tkhd && tkhd.dataStart + 24 <= tkhd.end) {
                 const tkhdVer = bytes[tkhd.dataStart];
                 trackId = tkhdVer === 1 ? readMp4U32(view, tkhd.dataStart + 20) : readMp4U32(view, tkhd.dataStart + 12);
                 const matrixOffset = tkhd.dataStart + (tkhdVer === 1 ? 52 : 40);
                 if (matrixOffset + 36 <= tkhd.end) {
                     matrix = Array.from({ length: 9 }, (_, i) => readMp4U32(view, matrixOffset + i * 4));
+                }
+                const dimOffset = matrixOffset + 36;
+                if (dimOffset + 8 <= tkhd.end) {
+                    tkhdWidth = readMp4U32(view, dimOffset) / 65536;
+                    tkhdHeight = readMp4U32(view, dimOffset + 4) / 65536;
                 }
             }
             const edts = trakChildren.find(box => box.type === 'edts');
@@ -3119,9 +3150,21 @@
                 height = readMp4U16(view, sampleEntry.dataStart + 26);
                 const subBoxes = listBoxes(sampleEntry.dataStart + 78, sampleEntry.end);
                 const pasp = subBoxes.find(box => box.type === 'pasp');
+                let hasPasp = false;
                 if (pasp && pasp.dataStart + 8 <= pasp.end) {
-                    sarWidth = readMp4U32(view, pasp.dataStart) || 1;
-                    sarHeight = readMp4U32(view, pasp.dataStart + 4) || 1;
+                    const hSpacing = readMp4U32(view, pasp.dataStart);
+                    const vSpacing = readMp4U32(view, pasp.dataStart + 4);
+                    if (hSpacing > 0 && vSpacing > 0) {
+                        [sarWidth, sarHeight] = reducePositiveRatio(hSpacing, vSpacing);
+                        hasPasp = true;
+                    }
+                }
+                if (!hasPasp && width > 0 && height > 0 && tkhdWidth > 0 && tkhdHeight > 0) {
+                    const [tw, th] = reducePositiveRatio(Math.round(tkhdWidth * height), Math.round(tkhdHeight * width));
+                    if (Math.abs((tw / th) - 1) > 0.005) {
+                        sarWidth = tw;
+                        sarHeight = th;
+                    }
                 }
                 const avcC = subBoxes.find(box => box.type === 'avcC');
                 if (avcC && avcC.end - avcC.dataStart >= 7) {
@@ -3256,7 +3299,7 @@
 
             const track = {
                 trackId, handler, timescale: timescale || 1000, duration,
-                width, height, sarWidth, sarHeight, matrix, hasEditList, codec, description,
+                width, height, tkhdWidth, tkhdHeight, sarWidth, sarHeight, matrix, hasEditList, codec, description,
                 sampleEntryRaw, sampleEntryType: sampleEntry.type,
                 samples, rawBytes: bytes
             };
@@ -3537,22 +3580,29 @@
     async function createCroppedVideoFrame(frame, crop, fallbackDurationUs, cropCanvas, cropCtx) {
         const timestamp = frame.timestamp;
         const duration = frame.duration || fallbackDurationUs;
+        const visRect = frame.visibleRect;
+        const visX = Math.max(0, Math.floor(visRect?.x || 0));
+        const visY = Math.max(0, Math.floor(visRect?.y || 0));
+        const visW = visRect?.width || frame.codedWidth || crop.w;
+        const visH = visRect?.height || frame.codedHeight || crop.h;
         if (frame.format === 'I420' || frame.format === 'NV12') {
             const size = frame.allocationSize();
             const src = new Uint8Array(size);
             const layout = await frame.copyTo(src);
             const w = crop.w;
             const h = crop.h;
+            const srcX = visX + crop.x;
+            const srcY = visY + crop.y;
             const cw = w >> 1;
             const ch = h >> 1;
-            const cx = crop.x >> 1;
-            const cy = crop.y >> 1;
+            const cx = srcX >> 1;
+            const cy = srcY >> 1;
             const colorSpace = frame.colorSpace?.toJSON ? frame.colorSpace.toJSON() : undefined;
             if (frame.format === 'I420') {
                 const out = new Uint8Array(w * h + cw * ch * 2);
                 let dst = 0;
                 for (let y = 0; y < h; y++) {
-                    const sOff = layout[0].offset + (crop.y + y) * layout[0].stride + crop.x;
+                    const sOff = layout[0].offset + (srcY + y) * layout[0].stride + srcX;
                     out.set(src.subarray(sOff, sOff + w), dst);
                     dst += w;
                 }
@@ -3574,12 +3624,12 @@
             const out = new Uint8Array(w * h + w * ch);
             let dst = 0;
             for (let y = 0; y < h; y++) {
-                const sOff = layout[0].offset + (crop.y + y) * layout[0].stride + crop.x;
+                const sOff = layout[0].offset + (srcY + y) * layout[0].stride + srcX;
                 out.set(src.subarray(sOff, sOff + w), dst);
                 dst += w;
             }
             for (let y = 0; y < ch; y++) {
-                const sOff = layout[1].offset + (cy + y) * layout[1].stride + crop.x;
+                const sOff = layout[1].offset + (cy + y) * layout[1].stride + (cx << 1);
                 out.set(src.subarray(sOff, sOff + w), dst);
                 dst += w;
             }
@@ -3588,7 +3638,15 @@
                 timestamp, duration, colorSpace
             });
         }
-        cropCtx.drawImage(frame, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.w, crop.h);
+        const dispW = frame.displayWidth || visW;
+        const dispH = frame.displayHeight || visH;
+        const scaleX = visW > 0 ? dispW / visW : 1;
+        const scaleY = visH > 0 ? dispH / visH : 1;
+        cropCtx.drawImage(
+            frame,
+            crop.x * scaleX, crop.y * scaleY, crop.w * scaleX, crop.h * scaleY,
+            0, 0, crop.w, crop.h
+        );
         return new VideoFrame(cropCanvas, { timestamp, duration });
     }
 
@@ -3710,11 +3768,16 @@
         const avc1 = makeMp4Box('avc1', avc1Head, makeMp4Box('avcC', avcC), makeMp4Box('pasp', mp4U32(safeSarWidth), mp4U32(safeSarHeight)));
         const videoStsd = makeMp4FullBox('stsd', 0, 0, mp4U32(1), avc1);
 
+        const tkhdWidthFixed = safeSarWidth === safeSarHeight
+            ? (width << 16)
+            : Math.max(1, Math.round((width * safeSarWidth / safeSarHeight) * 65536));
+        const tkhdHeightFixed = height << 16;
+
         function buildVideoTrak(mdatVideoOffset) {
             const tkhd = makeMp4FullBox('tkhd', 0, 3,
                 mp4U32(0), mp4U32(0), mp4U32(1), mp4U32(0), mp4U32(videoMovieDuration),
                 new Uint8Array(8), mp4U16(0), mp4U16(0), mp4U16(0), mp4U16(0),
-                videoMatrix, mp4U32(width << 16), mp4U32(height << 16)
+                videoMatrix, mp4U32(tkhdWidthFixed), mp4U32(tkhdHeightFixed)
             );
             const mdhd = makeMp4FullBox('mdhd', 0, 0, mp4U32(0), mp4U32(0), mp4U32(timescale), mp4U32(totalVideoTicks), mp4U16(0x55c4), mp4U16(0));
             const hdlr = makeMp4FullBox('hdlr', 0, 0, mp4U32(0), asciiBytes('vide'), new Uint8Array(12), asciiBytes('VideoHandler\0'));
@@ -4100,21 +4163,37 @@
         onStage?.('detecting');
         let origW = vTrack.width;
         let origH = vTrack.height;
+        let visX = 0;
+        let visY = 0;
+        let effectiveSarW = vTrack.sarWidth || 1;
+        let effectiveSarH = vTrack.sarHeight || 1;
         let detector = null;
         let scanCanvas = null;
         let scanCtx = null;
 
         const frameCount = await decodeVideoFramesPass(vTrack, signal, async (frame) => {
             if (!detector) {
-                origW = frame.codedWidth || frame.displayWidth || vTrack.width;
-                origH = frame.codedHeight || frame.displayHeight || vTrack.height;
+                const visRect = frame.visibleRect;
+                visX = Math.max(0, Math.floor(visRect?.x || 0));
+                visY = Math.max(0, Math.floor(visRect?.y || 0));
+                origW = visRect?.width || frame.codedWidth || frame.displayWidth || vTrack.width;
+                origH = visRect?.height || frame.codedHeight || frame.displayHeight || vTrack.height;
+                if (effectiveSarW === 1 && effectiveSarH === 1
+                    && frame.displayWidth > 0 && frame.displayHeight > 0
+                    && origW > 0 && origH > 0) {
+                    const [fw, fh] = reducePositiveRatio(frame.displayWidth * origH, frame.displayHeight * origW);
+                    if (Math.abs((fw / fh) - 1) > 0.005) {
+                        effectiveSarW = fw;
+                        effectiveSarH = fh;
+                    }
+                }
                 detector = createCropDetector(origW, origH, 24, 2);
             }
             if (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A') {
                 const size = frame.allocationSize();
                 const buf = new Uint8Array(size);
                 const layout = await frame.copyTo(buf);
-                detector.updateFromLuma(buf, layout[0].stride, layout[0].offset);
+                detector.updateFromLuma(buf, layout[0].stride, layout[0].offset + visY * layout[0].stride + visX);
             } else {
                 if (!scanCanvas) {
                     scanCanvas = document.createElement('canvas');
@@ -4218,8 +4297,8 @@
             videoChunks: chunks,
             avcC,
             audioTrack: aTrack,
-            sarWidth: vTrack.sarWidth,
-            sarHeight: vTrack.sarHeight,
+            sarWidth: effectiveSarW,
+            sarHeight: effectiveSarH,
             trackMatrix: vTrack.matrix
         });
         return {
@@ -4376,12 +4455,17 @@
                         : vTrack.samples.reduce((sum, s) => sum + s.duration, 0) / timescale;
 
                     let detector = null;
+                    let visX = 0;
+                    let visY = 0;
                     let scanCanvas = null;
                     let scanCtx = null;
                     await decodeVideoFramesPass(vTrack, signal, async (frame) => {
                         if (!detector) {
-                            origW = frame.codedWidth || frame.displayWidth || vTrack.width;
-                            origH = frame.codedHeight || frame.displayHeight || vTrack.height;
+                            const visRect = frame.visibleRect;
+                            visX = Math.max(0, Math.floor(visRect?.x || 0));
+                            visY = Math.max(0, Math.floor(visRect?.y || 0));
+                            origW = visRect?.width || frame.codedWidth || frame.displayWidth || vTrack.width;
+                            origH = visRect?.height || frame.codedHeight || frame.displayHeight || vTrack.height;
                             if ((frame.displayWidth && frame.displayWidth !== origW)
                                 || (frame.displayHeight && frame.displayHeight !== origH)) {
                                 throw new Error('当前 MP4 使用非 1:1 像素宽高比，无法按编码像素检边');
@@ -4392,7 +4476,7 @@
                             const size = frame.allocationSize();
                             const buf = new Uint8Array(size);
                             const layout = await frame.copyTo(buf);
-                            detector.updateFromLuma(buf, layout[0].stride, layout[0].offset);
+                            detector.updateFromLuma(buf, layout[0].stride, layout[0].offset + visY * layout[0].stride + visX);
                         } else {
                             if (!scanCanvas) {
                                 scanCanvas = document.createElement('canvas');
