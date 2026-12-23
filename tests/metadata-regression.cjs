@@ -78,7 +78,8 @@ function probeVideo(file) {
 async function openClosedShadowInspector(page, cdp) {
     const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
     const htmlNode = root.children.find(n => n.nodeName === 'HTML');
-    const host = htmlNode.children.find(n => n.attributes?.includes('data-video-resource-sniffer'));
+    const bodyNode = htmlNode.children.find(n => n.nodeName === 'BODY');
+    const host = (bodyNode || htmlNode).children.find(n => n.attributes?.includes('data-video-resource-sniffer'));
     assert.ok(host?.shadowRoots?.[0]?.nodeId, 'closed Shadow DOM host missing');
     const { object } = await cdp.send('DOM.resolveNode', { nodeId: host.shadowRoots[0].nodeId });
     async function inspect(expression) {

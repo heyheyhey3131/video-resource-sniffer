@@ -105,6 +105,10 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
   2. **修复更新地址与多实例排查**：`@updateURL`/`@downloadURL` 改为标准 ASCII 百分号编码，避免部分移动浏览器/脚本管理器更新失败或产生重复条目；面板底部展示当前运行版本号（`v1.2.11`），并在检测到旧版重复实例已占坑时输出明确警告。若升级后仍看到“当前 MP4 使用非 1:1 像素宽高比，请改用本地 FFmpeg 命令”，说明页面实际仍在执行旧版 v1.2.9，请删除旧脚本实例并刷新页面后确认面板底部显示 `v1.2.11`。
   3. **真实 Edge UI 回归**：`tests/metadata-regression.cjs` 升级为完整封闭 Shadow DOM UI 点击「去黑边 MP4」真实下载回归，覆盖普通 X GIF、`pasp` SAR 2:1、完整 FFmpeg SAR 2:1、纯 VUI SAR 2:1 及 90° 旋转矩阵样本，逐一验证下载文件裁切（`320×338`、`cropdetect` 无黑边）、`pasp`/`tkhd`/显示矩阵元数据与旧版重复实例告警。
 
+### X 页面悬浮按钮持久化（v1.2.12）
+
+X/React 在首屏水合或路由更新时可能移除注入到页面中的悬浮宿主节点，导致 Via 看不到脚本按钮，但脚本实例与媒体嗅探仍在运行。v1.2.12 增加宿主节点持久化：检测到节点被移除时自动重新挂载，不重复创建资源列表或面板状态。已在 `https://x.com/Miduowa/status/2135415634955825379?s=09` 的移动 Via UA 环境验证悬浮按钮恢复显示；`tests/ui-persistence-regression.cjs` 连续三次模拟 X 删除宿主节点，均成功重新挂载并打开封闭 Shadow DOM 面板。
+
 ### 自动去黑边 · 本地 FFmpeg 兜底（v1.2.8 保留）
 
 部分视频源帧本身自带窄黑边（例如录制或裁剪偏移导致的顶部/四周固定暗条）。由于脚本的原始下载路径始终保留源站字节、不做自动转码，这类源帧固有黑边会原样保留在原始下载的 MP4 中；而外部播放器因画面比例不一致产生的留空仍由外部播放器自身控制，需在对应播放器内切换缩放/铺满或使用「适配外部播放器」。
@@ -154,6 +158,7 @@ node --check 视频资源嗅探下载.user.js
 node --test tests/sniffer.test.cjs
 node tests/tapdl-regression.cjs
 node tests/metadata-regression.cjs
+node tests/ui-persistence-regression.cjs
 node tests/player-regression.cjs
 node tests/trim-regression.cjs
 node tests/bench.cjs
@@ -175,6 +180,7 @@ node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
 
 ## 版本
 
+- `1.2.12` - 修复 X/React 首屏水合或路由更新移除悬浮宿主节点、导致 Via 看不到脚本按钮的问题；节点被删除时自动重新挂载，新增真实 X 帖子验证与 `tests/ui-persistence-regression.cjs` 连续删除/重挂载回归。
 - `1.2.11` - 补齐纯 H.264 VUI SAR 与 `tkhd` 显示尺寸保留、基于 `frame.visibleRect` 检边/裁切及非 YUV 帧 Canvas 兜底 SAR 坐标换算；`@updateURL`/`@downloadURL` 改用 ASCII 百分号编码，面板底部显示版本号并检测旧版重复脚本实例；升级 `tests/metadata-regression.cjs` 为真实 Edge UI 下载全链路回归。
 - `1.2.10` - 修复部分 X GIF 因非 1:1 SAR 或 `tkhd` 旋转/变换矩阵而被「去黑边 MP4」拒绝的问题；现在导出会保留原始 `pasp` 与矩阵，新增真实 Edge 元数据回归 `tests/metadata-regression.cjs`。
 - `1.2.9` - 抓包复现并对比 TapDL 真实下载链路后，将去黑边与 X GIF 动画导出重构进脚本浏览器端：嗅探识别 `video.twimg.com/tweet_video/*.mp4` 为 `X GIF`，一键在浏览器内完成全帧 `cropdetect(limit=24, round=2)` 检测、原生 `I420/NV12` YUV 无偏色裁切 + WebCodecs H.264 `+faststart` MP4 封装（无黑边样本自动跳过重编码直出原件）及纯 JS 256 色 LZW `GIF89a` 导出（支持无 WebCodecs 降级与 Via 系统分享），始终保留原件且透明披露尺寸与有损变更；新增 TapDL 样本对比与浏览器直下回归测试 `tests/tapdl-regression.cjs`。

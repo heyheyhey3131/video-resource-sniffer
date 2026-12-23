@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.11
+// @version      1.2.12
 // @description  嗅探并下载视频，支持浏览器内直接去黑边导出 MP4 与 X GIF 动画导出（免外部命令，保留原件）、原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
@@ -26,7 +26,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '1.2.11';
+    const SCRIPT_VERSION = '1.2.12';
     const INSTANCE_KEY = '__video_resource_sniffer_v1__';
     const MESSAGE_KEY = '__video_resource_sniffer_message_v1__';
     const MAX_RESOURCES = 250;
@@ -1455,9 +1455,17 @@
         panel.append(header, toolbar, empty, list, footer, liveRegion);
         dialog.append(panel);
         shadow.append(fab, dialog);
-        document.documentElement.append(host);
+        const mountHost = () => {
+            if (!host.isConnected && document.documentElement) {
+                (document.body || document.documentElement).append(host);
+            }
+        };
+        mountHost();
+        // X/React 在首屏水合和路由更新时可能移除注入节点；仅在其被移除时重新挂载。
+        const mountObserver = new MutationObserver(mountHost);
+        mountObserver.observe(document, { childList: true, subtree: true });
 
-        ui = { host, shadow, fab, dialog, fullscreenButton, summary, scanButton, clearButton, empty, list, liveRegion };
+        ui = { host, shadow, fab, dialog, fullscreenButton, summary, scanButton, clearButton, empty, list, liveRegion, mountObserver };
 
         applyFabPosition(defaultFabPosition());
         installFabInteractions();
