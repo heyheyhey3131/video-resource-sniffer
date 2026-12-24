@@ -21,7 +21,7 @@ function load(overrides = {}, baseline = false) {
         parseHlsManifest, createHlsDownloadPlan, canDownloadHlsVideo, parseAesIv,
         unwrapImageSegment, requestManifest, clearAllResources, downloadHlsVideo,
         cancelHlsDownload, releasePreparedDownload, installFetchHook, installXhrHook,
-        ${baseline ? '' : 'SCRIPT_VERSION, compareResources, requestMedia, streamHlsParts, safeReferrer, readResponseTextLimited, fitInputName, createFitExport, createTrimExport, computePlayerLayout, createUiStyles, isTwitterAnimatedGifUrl, canProcessMp4InBrowser, canExportGifInBrowser, processedOutputFilename, reducePositiveRatio, parseMp4Tracks, createPresentationSamples, assertSupportedVideoMetadata, createCropDetector, createCroppedVideoFrame, buildMp4Mux, encodeAnimatedGif, trimMp4BufferInBrowser, convertMp4ToGifInBrowser, exportProcessedMedia,'}
+        ${baseline ? '' : 'SCRIPT_VERSION, compareResources, requestMedia, streamHlsParts, safeReferrer, readResponseTextLimited, fitInputName, createFitExport, createTrimExport, computePlayerLayout, createUiStyles, isTwitterAnimatedGifUrl, canProcessMp4InBrowser, canExportGifInBrowser, processedOutputFilename, reducePositiveRatio, parseMp4Tracks, createPresentationSamples, assertSupportedVideoMetadata, createCropDetector, readFrameVisibleBox, scanVideoFrameLuma, decodeVideoFramesPass, createCroppedVideoFrame, buildMp4Mux, encodeAnimatedGif, trimMp4BufferInBrowser, decodeFramesViaVideoElement, convertMp4ToGifInBrowser, exportProcessedMedia,'}
     };`;
     const boot = '    installMessageBridge();';
     if (!source.includes(boot)) throw Error('Userscript bootstrap changed');

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频资源嗅探与下载
 // @namespace    https://github.com/heyheyhey3131/video-resource-sniffer
-// @version      1.2.12
+// @version      1.2.13
 // @description  嗅探并下载视频，支持浏览器内直接去黑边导出 MP4 与 X GIF 动画导出（免外部命令，保留原件）、原比例/填充预览与旧版 WebView 兼容。支持 HLS/DASH/MP4、AES-128、图片伪装分片、Via 与外部下载器。
 // @author       OpenCode
 // @license      MIT
@@ -26,7 +26,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '1.2.12';
+    const SCRIPT_VERSION = '1.2.13';
     const INSTANCE_KEY = '__video_resource_sniffer_v1__';
     const MESSAGE_KEY = '__video_resource_sniffer_message_v1__';
     const MAX_RESOURCES = 250;
@@ -39,6 +39,11 @@
     const MAX_BROWSER_GIF_PIXELS = 32 * 1024 * 1024;
     const MAX_BROWSER_GIF_OUTPUT_BYTES = 64 * 1024 * 1024;
     const MAX_BROWSER_MP4_OUTPUT_BYTES = 64 * 1024 * 1024;
+    const WEBCODECS_CONFIG_TIMEOUT_MS = 3000;
+    const WEBCODECS_STALL_TIMEOUT_MS = 4000;
+    const WEBCODECS_COPY_TIMEOUT_MS = 3000;
+    const WEBCODECS_PASS_TIMEOUT_MS = 25000;
+    const MEDIA_EXPORT_FETCH_TIMEOUT_MS = 30000;
     const MAX_MP4_SAMPLES = 1_000_000;
     const MAX_MP4_BOXES = 100_000;
     const FAB_POSITION_KEY = 'videoResourceSnifferFabPosition';
@@ -2557,6 +2562,16 @@
         return error?.name === 'AbortError';
     }
 
+    function createTimeoutError(message) {
+        const error = new Error(message || '操作超时');
+        error.name = 'TimeoutError';
+        return error;
+    }
+
+    function isTimeoutError(error) {
+        return error?.name === 'TimeoutError';
+    }
+
     async function yieldToMain() {
         if (globalThis.scheduler && typeof globalThis.scheduler.yield === 'function') {
             await globalThis.scheduler.yield();
@@ -2566,21 +2581,34 @@
     }
 
     function awaitWithAbort(promise, signal) {
-        if (!signal) return promise;
-        if (signal.aborted) {
+        return awaitWithTimeout(promise, signal, 0);
+    }
+
+    function awaitWithTimeout(promise, signal, timeoutMs, timeoutMessage) {
+        if (signal?.aborted) {
             Promise.resolve(promise).catch(() => {});
             return Promise.reject(createAbortError());
         }
+        const bounded = Number.isFinite(timeoutMs) && timeoutMs > 0;
+        if (!signal && !bounded) return promise;
         return new Promise((resolve, reject) => {
             let settled = false;
+            let timer = 0;
+            const cleanup = () => {
+                if (timer) window.clearTimeout(timer);
+                signal?.removeEventListener('abort', onAbort);
+            };
             const finish = (fn, value) => {
                 if (settled) return;
                 settled = true;
-                signal.removeEventListener('abort', onAbort);
+                cleanup();
                 fn(value);
             };
             const onAbort = () => finish(reject, createAbortError());
-            signal.addEventListener('abort', onAbort, { once: true });
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            if (bounded) {
+                timer = window.setTimeout(() => finish(reject, createTimeoutError(timeoutMessage)), timeoutMs);
+            }
             Promise.resolve(promise).then(
                 value => finish(resolve, value),
                 error => finish(reject, error)
@@ -3522,46 +3550,245 @@
         return { updateFromLuma, updateFromRgba, finish };
     }
 
-    async function decodeVideoFramesPass(videoTrack, signal, onFrame) {
-        if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
-            throw new Error('当前浏览器不支持 WebCodecs VideoDecoder');
+    function readFrameVisibleBox(frame, fallbackWidth, fallbackHeight) {
+        const codedW = Number(frame?.codedWidth) > 0 ? Math.floor(frame.codedWidth) : 0;
+        const codedH = Number(frame?.codedHeight) > 0 ? Math.floor(frame.codedHeight) : 0;
+        const visRect = frame?.visibleRect;
+        const rawX = Number(visRect?.x);
+        const rawY = Number(visRect?.y);
+        const rawW = Number(visRect?.width);
+        const rawH = Number(visRect?.height);
+        const visX = Number.isFinite(rawX) && rawX > 0 ? Math.floor(rawX) : 0;
+        const visY = Number.isFinite(rawY) && rawY > 0 ? Math.floor(rawY) : 0;
+        let visW = Number.isFinite(rawW) && rawW > 0
+            ? Math.floor(rawW) : (codedW || Number(frame?.displayWidth) || fallbackWidth || 0);
+        let visH = Number.isFinite(rawH) && rawH > 0
+            ? Math.floor(rawH) : (codedH || Number(frame?.displayHeight) || fallbackHeight || 0);
+        if (codedW > 0 && visX + visW > codedW) visW = Math.max(0, codedW - visX);
+        if (codedH > 0 && visY + visH > codedH) visH = Math.max(0, codedH - visY);
+        return { visX, visY, visW, visH, codedW, codedH };
+    }
+
+    async function scanVideoFrameLuma(frame, origW, origH, detector, canvasState, signal) {
+        const { visX, visY, visW, visH } = readFrameVisibleBox(frame, origW, origH);
+        const canUseLumaCopy = (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A')
+            && typeof frame.allocationSize === 'function'
+            && typeof frame.copyTo === 'function'
+            && visW >= origW && visH >= origH
+            && !canvasState.copyFailed;
+        if (canUseLumaCopy) {
+            try {
+                const size = frame.allocationSize();
+                if (!Number.isFinite(size) || size <= 0) throw new Error('VideoFrame allocationSize 无效');
+                const buf = new Uint8Array(size);
+                const layout = await awaitWithTimeout(
+                    frame.copyTo(buf),
+                    signal,
+                    WEBCODECS_COPY_TIMEOUT_MS,
+                    'VideoFrame.copyTo 超时'
+                );
+                const yPlane = Array.isArray(layout) ? layout[0] : null;
+                const stride = Number(yPlane?.stride);
+                const baseOffset = Number(yPlane?.offset);
+                const startOffset = baseOffset + visY * stride + visX;
+                if (!Number.isFinite(stride) || stride < origW
+                    || !Number.isFinite(baseOffset) || baseOffset < 0
+                    || startOffset < 0
+                    || startOffset + (origH - 1) * stride + origW > buf.length) {
+                    throw new Error('VideoFrame Y 平面布局越界');
+                }
+                detector.updateFromLuma(buf, stride, startOffset);
+                return;
+            } catch (error) {
+                if (isAbortError(error)) throw error;
+                canvasState.copyFailed = true;
+                console.debug('[视频嗅探] VideoFrame.copyTo 不可用，改用 Canvas 读取像素', error);
+            }
         }
-        const config = {
-            codec: videoTrack.codec,
-            codedWidth: videoTrack.width,
-            codedHeight: videoTrack.height,
-            description: videoTrack.description
-        };
-        const supported = await VideoDecoder.isConfigSupported(config);
+        if (!canvasState.canvas) {
+            canvasState.canvas = document.createElement('canvas');
+            canvasState.canvas.width = origW;
+            canvasState.canvas.height = origH;
+            canvasState.ctx = canvasState.canvas.getContext('2d', { willReadFrequently: true });
+            if (!canvasState.ctx) throw new Error('无法创建 2D Canvas 上下文');
+        }
+        canvasState.ctx.drawImage(frame, 0, 0, origW, origH);
+        detector.updateFromRgba(canvasState.ctx.getImageData(0, 0, origW, origH).data);
+    }
+
+    async function decodeVideoFramesAttempt(videoTrack, config, signal, onFrame, {
+        configTimeoutMs = WEBCODECS_CONFIG_TIMEOUT_MS,
+        stallTimeoutMs = WEBCODECS_STALL_TIMEOUT_MS,
+        passTimeoutMs = WEBCODECS_PASS_TIMEOUT_MS
+    } = {}) {
+        if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function'
+            || typeof VideoDecoder.isConfigSupported !== 'function') {
+            throw new Error('当前浏览器不支持完整 WebCodecs VideoDecoder');
+        }
+        const supported = await awaitWithTimeout(
+            VideoDecoder.isConfigSupported(config),
+            signal,
+            configTimeoutMs,
+            'WebCodecs 解码能力检测超时'
+        );
         if (!supported?.supported) throw new Error(`浏览器暂不支持解码 ${videoTrack.codec}`);
 
         const queue = [];
         let decodeError = null;
+        let consumerError = null;
+        let timeoutError = null;
         let frameIndex = 0;
-        const decoder = new VideoDecoder({
-            output: frame => queue.push(frame),
-            error: err => { decodeError = err; }
-        });
-        decoder.configure(config);
+        let finished = false;
+        let drainPromise = null;
+        let stallTimer = 0;
+        let passTimer = 0;
+        const waiters = new Set();
+        const passController = new AbortController();
 
-        async function drainQueue() {
+        const getFatalError = () => {
+            if (signal?.aborted) return createAbortError();
+            return decodeError || consumerError || timeoutError || null;
+        };
+
+        const wakeWaiters = () => {
+            if (!waiters.size) return;
+            const snapshot = [...waiters];
+            waiters.clear();
+            for (const wake of snapshot) wake();
+        };
+
+        const closeQueuedFrames = () => {
             while (queue.length > 0) {
-                const frame = queue.shift();
-                try {
-                    if (signal?.aborted) throw createAbortError();
-                    if (decodeError) throw decodeError;
-                    await onFrame(frame, frameIndex++);
-                } finally {
-                    frame.close();
+                const leftover = queue.shift();
+                try { leftover?.close?.(); } catch (_) {}
+            }
+        };
+
+        const resetStallTimer = () => {
+            if (stallTimer) window.clearTimeout(stallTimer);
+            stallTimer = 0;
+            if (finished || !(stallTimeoutMs > 0)) return;
+            stallTimer = window.setTimeout(() => {
+                if (finished) return;
+                timeoutError ||= createTimeoutError('WebCodecs 解码无响应超时');
+                passController.abort();
+                closeQueuedFrames();
+                wakeWaiters();
+            }, stallTimeoutMs);
+        };
+
+        const pumpQueue = async () => {
+            try {
+                while (queue.length > 0) {
+                    const frame = queue.shift();
+                    try {
+                        const fatal = getFatalError();
+                        if (fatal) {
+                            consumerError ||= fatal;
+                            break;
+                        }
+                        resetStallTimer();
+                        await onFrame(frame, frameIndex++, passController.signal);
+                        resetStallTimer();
+                    } catch (error) {
+                        const wrapped = error instanceof Error ? error : new Error(String(error || '视频帧处理失败'));
+                        if (!isAbortError(wrapped)) wrapped.fromConsumer = true;
+                        consumerError ||= wrapped;
+                        passController.abort();
+                        break;
+                    } finally {
+                        try { frame?.close?.(); } catch (_) {}
+                        wakeWaiters();
+                    }
+                }
+            } finally {
+                if (getFatalError()) closeQueuedFrames();
+                drainPromise = null;
+                wakeWaiters();
+                if (!finished && !getFatalError() && queue.length > 0) {
+                    drainPromise = pumpQueue();
                 }
             }
+        };
+
+        const kickDrain = () => {
+            if (!drainPromise && queue.length > 0) {
+                drainPromise = pumpQueue();
+            }
+        };
+
+        const decoder = new VideoDecoder({
+            output: frame => {
+                if (finished || getFatalError()) {
+                    try { frame?.close?.(); } catch (_) {}
+                    return;
+                }
+                resetStallTimer();
+                queue.push(frame);
+                kickDrain();
+                wakeWaiters();
+            },
+            error: err => {
+                decodeError ||= (err instanceof Error ? err : new Error(String(err || 'WebCodecs 解码错误')));
+                passController.abort();
+                closeQueuedFrames();
+                wakeWaiters();
+            }
+        });
+
+        const onDequeue = () => {
+            if (!finished) resetStallTimer();
+            wakeWaiters();
+        };
+        const onAbort = () => {
+            passController.abort();
+            closeQueuedFrames();
+            wakeWaiters();
+        };
+
+        if (typeof decoder.addEventListener === 'function') {
+            try { decoder.addEventListener('dequeue', onDequeue); } catch (_) {}
         }
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        const waitForChange = (pollMs = 0) => new Promise(resolve => {
+            let done = false;
+            let pollTimer = 0;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                if (pollTimer) window.clearTimeout(pollTimer);
+                waiters.delete(finish);
+                resolve();
+            };
+            waiters.add(finish);
+            if (pollMs > 0) pollTimer = window.setTimeout(finish, pollMs);
+        });
 
         try {
+            if (typeof decoder.configure !== 'function' || typeof decoder.decode !== 'function'
+                || typeof decoder.flush !== 'function') {
+                throw new Error('当前浏览器 VideoDecoder 接口不完整');
+            }
+            if (passTimeoutMs > 0) {
+                passTimer = window.setTimeout(() => {
+                    if (finished) return;
+                    timeoutError ||= createTimeoutError('WebCodecs 解码总耗时超时');
+                    passController.abort();
+                    closeQueuedFrames();
+                    wakeWaiters();
+                }, passTimeoutMs);
+            }
+            resetStallTimer();
+            decoder.configure(config);
+
             const timescale = videoTrack.timescale || 1000;
             for (let i = 0; i < videoTrack.samples.length; i++) {
-                if (signal?.aborted) throw createAbortError();
-                if (decodeError) throw decodeError;
+                const fatal = getFatalError();
+                if (fatal) throw fatal;
+                if (decoder.state === 'closed') {
+                    throw decodeError || new Error('WebCodecs VideoDecoder 已关闭');
+                }
                 const sample = videoTrack.samples[i];
                 const chunkData = videoTrack.rawBytes.subarray(sample.offset, sample.offset + sample.size);
                 decoder.decode(new EncodedVideoChunk({
@@ -3570,44 +3797,176 @@
                     duration: Math.round((sample.duration * 1e6) / timescale),
                     data: chunkData
                 }));
-                if (queue.length >= 2 || decoder.decodeQueueSize >= 4) {
-                    await yieldToMain();
-                    await drainQueue();
+
+                while (!getFatalError() && (queue.length >= 2 || (Number(decoder.decodeQueueSize) || 0) >= 6)) {
+                    kickDrain();
+                    await waitForChange(25);
                 }
             }
-            await awaitWithAbort(decoder.flush(), signal);
-            await drainQueue();
-            if (decodeError) throw decodeError;
+
+            const preFlushFatal = getFatalError();
+            if (preFlushFatal) throw preFlushFatal;
+
+            let flushDone = false;
+            let flushError = null;
+            const flushPromise = Promise.resolve().then(() => decoder.flush()).then(
+                () => {
+                    flushDone = true;
+                    wakeWaiters();
+                },
+                error => {
+                    flushError = error;
+                    flushDone = true;
+                    wakeWaiters();
+                }
+            );
+
+            while (!flushDone) {
+                const fatal = getFatalError();
+                if (fatal) {
+                    flushPromise.catch(() => {});
+                    throw fatal;
+                }
+                kickDrain();
+                await waitForChange(50);
+            }
+
+            if (flushError) {
+                const fatal = getFatalError();
+                throw fatal || flushError;
+            }
+
+            while (drainPromise || queue.length > 0) {
+                const fatal = getFatalError();
+                if (fatal) throw fatal;
+                kickDrain();
+                await waitForChange(50);
+            }
+
+            const finalFatal = getFatalError();
+            if (finalFatal) throw finalFatal;
+            if (frameIndex === 0) throw new Error('WebCodecs 未解码出任何视频帧');
             return frameIndex;
+        } catch (error) {
+            if (error && typeof error === 'object') error.decodedFrameCount = frameIndex;
+            throw error;
         } finally {
-            while (queue.length > 0) queue.shift().close();
-            try { decoder.close(); } catch (_) {}
+            finished = true;
+            passController.abort();
+            if (stallTimer) window.clearTimeout(stallTimer);
+            if (passTimer) window.clearTimeout(passTimer);
+            signal?.removeEventListener('abort', onAbort);
+            if (typeof decoder.removeEventListener === 'function') {
+                try { decoder.removeEventListener('dequeue', onDequeue); } catch (_) {}
+            }
+            closeQueuedFrames();
+            try {
+                if (decoder.state !== 'closed') decoder.close();
+            } catch (_) {}
+            wakeWaiters();
         }
     }
 
-    async function createCroppedVideoFrame(frame, crop, fallbackDurationUs, cropCanvas, cropCtx) {
+    async function decodeVideoFramesPass(videoTrack, signal, onFrame, options = {}) {
+        const {
+            allowSoftwareRetry = true,
+            retrySoftwareOnTimeout = false,
+            configTimeoutMs = WEBCODECS_CONFIG_TIMEOUT_MS,
+            stallTimeoutMs = WEBCODECS_STALL_TIMEOUT_MS,
+            passTimeoutMs = WEBCODECS_PASS_TIMEOUT_MS
+        } = options;
+        const baseConfig = {
+            codec: videoTrack.codec,
+            codedWidth: videoTrack.width,
+            codedHeight: videoTrack.height,
+            description: videoTrack.description
+        };
+        try {
+            return await decodeVideoFramesAttempt(videoTrack, baseConfig, signal, onFrame, {
+                configTimeoutMs, stallTimeoutMs, passTimeoutMs
+            });
+        } catch (firstError) {
+            if (!allowSoftwareRetry || isAbortError(firstError) || firstError?.name === 'MediaLimitError'
+                || firstError?.fromConsumer || (firstError?.decodedFrameCount || 0) > 0
+                || (isTimeoutError(firstError) && !retrySoftwareOnTimeout)) {
+                throw firstError;
+            }
+            if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function'
+                || typeof VideoDecoder.isConfigSupported !== 'function') {
+                throw firstError;
+            }
+            console.debug('[视频嗅探] WebCodecs 默认解码失败，尝试 software 解码兜底', firstError);
+            return await decodeVideoFramesAttempt(
+                videoTrack,
+                { ...baseConfig, hardwareAcceleration: 'prefer-software' },
+                signal,
+                onFrame,
+                { configTimeoutMs, stallTimeoutMs, passTimeoutMs }
+            );
+        }
+    }
+
+    async function createCroppedVideoFrame(frame, crop, fallbackDurationUs, cropCanvas, cropCtx, signal) {
         const timestamp = frame.timestamp;
         const duration = frame.duration || fallbackDurationUs;
-        const visRect = frame.visibleRect;
-        const visX = Math.max(0, Math.floor(visRect?.x || 0));
-        const visY = Math.max(0, Math.floor(visRect?.y || 0));
-        const visW = visRect?.width || frame.codedWidth || crop.w;
-        const visH = visRect?.height || frame.codedHeight || crop.h;
-        if (frame.format === 'I420' || frame.format === 'NV12') {
-            const size = frame.allocationSize();
-            const src = new Uint8Array(size);
-            const layout = await frame.copyTo(src);
-            const w = crop.w;
-            const h = crop.h;
-            const srcX = visX + crop.x;
-            const srcY = visY + crop.y;
-            const cw = w >> 1;
-            const ch = h >> 1;
-            const cx = srcX >> 1;
-            const cy = srcY >> 1;
-            const colorSpace = frame.colorSpace?.toJSON ? frame.colorSpace.toJSON() : undefined;
-            if (frame.format === 'I420') {
-                const out = new Uint8Array(w * h + cw * ch * 2);
+        const { visX, visY, visW, visH } = readFrameVisibleBox(frame, crop.w, crop.h);
+        if ((frame.format === 'I420' || frame.format === 'NV12')
+            && typeof frame.allocationSize === 'function'
+            && typeof frame.copyTo === 'function') {
+            try {
+                const size = frame.allocationSize();
+                if (!Number.isFinite(size) || size <= 0) throw new Error('VideoFrame allocationSize 无效');
+                const src = new Uint8Array(size);
+                const layout = await awaitWithTimeout(
+                    frame.copyTo(src),
+                    signal,
+                    WEBCODECS_COPY_TIMEOUT_MS,
+                    'VideoFrame.copyTo 超时'
+                );
+                const w = crop.w;
+                const h = crop.h;
+                const srcX = visX + crop.x;
+                const srcY = visY + crop.y;
+                const cw = w >> 1;
+                const ch = h >> 1;
+                const cx = srcX >> 1;
+                const cy = srcY >> 1;
+                const colorSpace = frame.colorSpace?.toJSON ? frame.colorSpace.toJSON() : undefined;
+                if (frame.format === 'I420') {
+                    if (!Array.isArray(layout) || layout.length < 3
+                        || layout[0].offset + (srcY + h - 1) * layout[0].stride + srcX + w > src.length
+                        || layout[1].offset + (cy + ch - 1) * layout[1].stride + cx + cw > src.length
+                        || layout[2].offset + (cy + ch - 1) * layout[2].stride + cx + cw > src.length) {
+                        throw new Error('I420 平面布局越界');
+                    }
+                    const out = new Uint8Array(w * h + cw * ch * 2);
+                    let dst = 0;
+                    for (let y = 0; y < h; y++) {
+                        const sOff = layout[0].offset + (srcY + y) * layout[0].stride + srcX;
+                        out.set(src.subarray(sOff, sOff + w), dst);
+                        dst += w;
+                    }
+                    for (let y = 0; y < ch; y++) {
+                        const sOff = layout[1].offset + (cy + y) * layout[1].stride + cx;
+                        out.set(src.subarray(sOff, sOff + cw), dst);
+                        dst += cw;
+                    }
+                    for (let y = 0; y < ch; y++) {
+                        const sOff = layout[2].offset + (cy + y) * layout[2].stride + cx;
+                        out.set(src.subarray(sOff, sOff + cw), dst);
+                        dst += cw;
+                    }
+                    return new VideoFrame(out, {
+                        format: 'I420', codedWidth: w, codedHeight: h,
+                        timestamp, duration, colorSpace
+                    });
+                }
+                if (!Array.isArray(layout) || layout.length < 2
+                    || layout[0].offset + (srcY + h - 1) * layout[0].stride + srcX + w > src.length
+                    || layout[1].offset + (cy + ch - 1) * layout[1].stride + (cx << 1) + w > src.length) {
+                    throw new Error('NV12 平面布局越界');
+                }
+                const out = new Uint8Array(w * h + w * ch);
                 let dst = 0;
                 for (let y = 0; y < h; y++) {
                     const sOff = layout[0].offset + (srcY + y) * layout[0].stride + srcX;
@@ -3615,36 +3974,18 @@
                     dst += w;
                 }
                 for (let y = 0; y < ch; y++) {
-                    const sOff = layout[1].offset + (cy + y) * layout[1].stride + cx;
-                    out.set(src.subarray(sOff, sOff + cw), dst);
-                    dst += cw;
-                }
-                for (let y = 0; y < ch; y++) {
-                    const sOff = layout[2].offset + (cy + y) * layout[2].stride + cx;
-                    out.set(src.subarray(sOff, sOff + cw), dst);
-                    dst += cw;
+                    const sOff = layout[1].offset + (cy + y) * layout[1].stride + (cx << 1);
+                    out.set(src.subarray(sOff, sOff + w), dst);
+                    dst += w;
                 }
                 return new VideoFrame(out, {
-                    format: 'I420', codedWidth: w, codedHeight: h,
+                    format: 'NV12', codedWidth: w, codedHeight: h,
                     timestamp, duration, colorSpace
                 });
+            } catch (error) {
+                if (isAbortError(error)) throw error;
+                console.debug('[视频嗅探] 裁切帧 YUV copyTo 失败，改用 Canvas 兜底', error);
             }
-            const out = new Uint8Array(w * h + w * ch);
-            let dst = 0;
-            for (let y = 0; y < h; y++) {
-                const sOff = layout[0].offset + (srcY + y) * layout[0].stride + srcX;
-                out.set(src.subarray(sOff, sOff + w), dst);
-                dst += w;
-            }
-            for (let y = 0; y < ch; y++) {
-                const sOff = layout[1].offset + (cy + y) * layout[1].stride + (cx << 1);
-                out.set(src.subarray(sOff, sOff + w), dst);
-                dst += w;
-            }
-            return new VideoFrame(out, {
-                format: 'NV12', codedWidth: w, codedHeight: h,
-                timestamp, duration, colorSpace
-            });
         }
         const dispW = frame.displayWidth || visW;
         const dispH = frame.displayHeight || visH;
@@ -4127,8 +4468,8 @@
         return concatUint8Arrays(parts);
     }
 
-    async function pickH264EncoderConfig(width, height, fps) {
-        if (typeof VideoEncoder !== 'function') {
+    async function pickH264EncoderConfig(width, height, fps, signal) {
+        if (typeof VideoEncoder !== 'function' || typeof VideoEncoder.isConfigSupported !== 'function') {
             throw new Error('当前浏览器不支持 WebCodecs VideoEncoder，请改用本地 FFmpeg 命令');
         }
         const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
@@ -4142,11 +4483,19 @@
             'avc1.42001e'
         ];
         for (const codec of candidates) {
+            if (signal?.aborted) throw createAbortError();
             const config = { codec, width, height, bitrate, framerate: fps, avc: { format: 'avc' } };
             try {
-                const sup = await VideoEncoder.isConfigSupported(config);
+                const sup = await awaitWithTimeout(
+                    VideoEncoder.isConfigSupported(config),
+                    signal,
+                    WEBCODECS_CONFIG_TIMEOUT_MS,
+                    'WebCodecs 编码能力检测超时'
+                );
                 if (sup?.supported) return config;
-            } catch (_) {}
+            } catch (error) {
+                if (isAbortError(error)) throw error;
+            }
         }
         throw new Error('当前浏览器不支持 H.264 WebCodecs 编码，请改用本地 FFmpeg 命令');
     }
@@ -4171,21 +4520,16 @@
         onStage?.('detecting');
         let origW = vTrack.width;
         let origH = vTrack.height;
-        let visX = 0;
-        let visY = 0;
         let effectiveSarW = vTrack.sarWidth || 1;
         let effectiveSarH = vTrack.sarHeight || 1;
         let detector = null;
-        let scanCanvas = null;
-        let scanCtx = null;
+        const scanCanvasState = { canvas: null, ctx: null, copyFailed: false };
 
-        const frameCount = await decodeVideoFramesPass(vTrack, signal, async (frame) => {
+        const frameCount = await decodeVideoFramesPass(vTrack, signal, async (frame, _index, passSignal) => {
             if (!detector) {
-                const visRect = frame.visibleRect;
-                visX = Math.max(0, Math.floor(visRect?.x || 0));
-                visY = Math.max(0, Math.floor(visRect?.y || 0));
-                origW = visRect?.width || frame.codedWidth || frame.displayWidth || vTrack.width;
-                origH = visRect?.height || frame.codedHeight || frame.displayHeight || vTrack.height;
+                const { visW, visH } = readFrameVisibleBox(frame, vTrack.width, vTrack.height);
+                origW = visW || vTrack.width;
+                origH = visH || vTrack.height;
                 if (effectiveSarW === 1 && effectiveSarH === 1
                     && frame.displayWidth > 0 && frame.displayHeight > 0
                     && origW > 0 && origH > 0) {
@@ -4197,22 +4541,8 @@
                 }
                 detector = createCropDetector(origW, origH, 24, 2);
             }
-            if (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A') {
-                const size = frame.allocationSize();
-                const buf = new Uint8Array(size);
-                const layout = await frame.copyTo(buf);
-                detector.updateFromLuma(buf, layout[0].stride, layout[0].offset + visY * layout[0].stride + visX);
-            } else {
-                if (!scanCanvas) {
-                    scanCanvas = document.createElement('canvas');
-                    scanCanvas.width = origW;
-                    scanCanvas.height = origH;
-                    scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
-                }
-                scanCtx.drawImage(frame, 0, 0, origW, origH);
-                detector.updateFromRgba(scanCtx.getImageData(0, 0, origW, origH).data);
-            }
-        });
+            await scanVideoFrameLuma(frame, origW, origH, detector, scanCanvasState, passSignal);
+        }, { retrySoftwareOnTimeout: true });
 
         const crop = detector ? detector.finish() : { x: 0, y: 0, w: origW, h: origH, cropped: false };
         if (!crop.cropped) {
@@ -4231,7 +4561,7 @@
 
         onStage?.('encoding-mp4');
         const fps = durationSec > 0 ? Math.max(1, Math.round(frameCount / durationSec)) : 15;
-        const encConfig = await pickH264EncoderConfig(crop.w, crop.h, fps);
+        const encConfig = await pickH264EncoderConfig(crop.w, crop.h, fps, signal);
 
         const chunks = [];
         let avcC = null;
@@ -4269,22 +4599,22 @@
         const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
 
         try {
-            await decodeVideoFramesPass(vTrack, signal, async (frame, index) => {
+            await decodeVideoFramesPass(vTrack, signal, async (frame, index, passSignal) => {
                 if (encError) throw encError;
                 const sample = presentationSamples[index] || presentationSamples[presentationSamples.length - 1];
                 const fallbackDurUs = Math.round(((sample?.presentationDuration || 1) * 1e6) / timescale);
-                const croppedFrame = await createCroppedVideoFrame(frame, crop, fallbackDurUs, cropCanvas, cropCtx);
+                const croppedFrame = await createCroppedVideoFrame(frame, crop, fallbackDurUs, cropCanvas, cropCtx, passSignal);
                 try {
                     encoder.encode(croppedFrame, { keyFrame: index === 0 || index % Math.max(15, fps * 2) === 0 });
                 } finally {
                     croppedFrame.close();
                 }
                 if (encoder.encodeQueueSize >= 8) await yieldToMain();
-            });
-            await awaitWithAbort(encoder.flush(), signal);
+            }, { retrySoftwareOnTimeout: true });
+            await awaitWithTimeout(encoder.flush(), signal, WEBCODECS_PASS_TIMEOUT_MS, 'WebCodecs 编码超时');
             if (encError) throw encError;
         } finally {
-            try { encoder.close(); } catch (_) {}
+            try { if (encoder.state !== 'closed') encoder.close(); } catch (_) {}
         }
 
         const durationByPts = new Map(presentationSamples.map(sample => [sample.pts, sample.presentationDuration]));
@@ -4323,10 +4653,13 @@
     }
 
     async function decodeFramesViaVideoElement(blob, signal) {
+        if (signal?.aborted) throw createAbortError();
         const blobUrl = URL.createObjectURL(blob);
         const video = document.createElement('video');
         video.muted = true;
         video.playsInline = true;
+        video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
         video.preload = 'auto';
         video.src = blobUrl;
         try {
@@ -4335,6 +4668,7 @@
                 const cleanup = () => {
                     signal?.removeEventListener('abort', onAbort);
                     video.removeEventListener('loadeddata', onLoaded);
+                    video.removeEventListener('canplay', onLoaded);
                     video.removeEventListener('error', onError);
                     window.clearTimeout(timer);
                 };
@@ -4345,13 +4679,17 @@
                     fn(value);
                 };
                 const onAbort = () => finish(reject, createAbortError());
-                const onLoaded = () => finish(resolve);
+                const onLoaded = () => {
+                    if (video.readyState >= 2) finish(resolve);
+                };
                 const onError = () => finish(reject, new Error('浏览器无法解码该视频'));
-                const timer = window.setTimeout(() => finish(reject, new Error('视频加载超时')), 15000);
+                const timer = window.setTimeout(() => finish(reject, createTimeoutError('视频加载超时')), 15000);
                 signal?.addEventListener('abort', onAbort, { once: true });
                 video.addEventListener('loadeddata', onLoaded, { once: true });
+                video.addEventListener('canplay', onLoaded);
                 video.addEventListener('error', onError, { once: true });
                 if (signal?.aborted) onAbort();
+                else if (video.readyState >= 2) finish(resolve);
                 else {
                     try { video.load(); } catch (error) { finish(reject, error); }
                 }
@@ -4367,6 +4705,7 @@
             fullCanvas.width = origW;
             fullCanvas.height = origH;
             const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
+            if (!fullCtx) throw new Error('无法创建 2D Canvas 上下文');
             const detector = createCropDetector(origW, origH, 24, 2);
             const rawFrames = [];
             const delaysCs = [];
@@ -4374,39 +4713,46 @@
 
             for (let i = 0; i < count; i++) {
                 if (signal?.aborted) throw createAbortError();
-                const target = Math.min(durationSec - 0.001, i * stepSec);
-                await new Promise((resolve, reject) => {
-                    let settled = false;
-                    const cleanup = () => {
-                        signal?.removeEventListener('abort', onAbort);
-                        video.removeEventListener('seeked', onSeeked);
-                        video.removeEventListener('error', onError);
-                        window.clearTimeout(timer);
-                    };
-                    const finish = (fn, value) => {
-                        if (settled) return;
-                        settled = true;
-                        cleanup();
-                        fn(value);
-                    };
-                    const onAbort = () => finish(reject, createAbortError());
-                    const onSeeked = () => finish(resolve);
-                    const onError = () => finish(reject, new Error('视频 seek 失败'));
-                    const timer = window.setTimeout(() => finish(reject, new Error('视频 seek 超时')), 10000);
-                    signal?.addEventListener('abort', onAbort, { once: true });
-                    video.addEventListener('seeked', onSeeked, { once: true });
-                    video.addEventListener('error', onError, { once: true });
-                    if (signal?.aborted) onAbort();
-                    else {
-                        try { video.currentTime = Math.max(0, target); }
-                        catch (error) { finish(reject, error); }
-                    }
-                });
+                if (i > 0 && i % 4 === 0) await yieldToMain();
+                const target = Math.max(0, Math.min(Math.max(0, durationSec - 0.001), i * stepSec));
+                const alreadyAtTarget = video.readyState >= 2 && !video.seeking
+                    && Math.abs(video.currentTime - target) < 0.0005;
+                if (!alreadyAtTarget) {
+                    await new Promise((resolve, reject) => {
+                        let settled = false;
+                        const cleanup = () => {
+                            signal?.removeEventListener('abort', onAbort);
+                            video.removeEventListener('seeked', onSeeked);
+                            video.removeEventListener('error', onError);
+                            window.clearTimeout(timer);
+                        };
+                        const finish = (fn, value) => {
+                            if (settled) return;
+                            settled = true;
+                            cleanup();
+                            fn(value);
+                        };
+                        const onAbort = () => finish(reject, createAbortError());
+                        const onSeeked = () => finish(resolve);
+                        const onError = () => finish(reject, new Error('视频 seek 失败'));
+                        const timer = window.setTimeout(() => finish(reject, createTimeoutError('视频 seek 超时')), 6000);
+                        signal?.addEventListener('abort', onAbort, { once: true });
+                        video.addEventListener('seeked', onSeeked, { once: true });
+                        video.addEventListener('error', onError, { once: true });
+                        if (signal?.aborted) onAbort();
+                        else {
+                            try { video.currentTime = target; }
+                            catch (error) { finish(reject, error); }
+                        }
+                    });
+                }
                 fullCtx.drawImage(video, 0, 0, origW, origH);
                 const imgData = fullCtx.getImageData(0, 0, origW, origH).data;
                 detector.updateFromRgba(imgData);
                 rawFrames.push(new Uint8Array(imgData));
-                delaysCs.push(Math.max(2, Math.round(stepSec * 100)));
+                const startCs = Math.round(i * stepSec * 100);
+                const endCs = Math.round((i + 1) * stepSec * 100);
+                delaysCs.push(Math.max(2, endCs - startCs));
             }
 
             const crop = detector.finish();
@@ -4426,7 +4772,7 @@
         } finally {
             video.pause();
             video.removeAttribute('src');
-            video.load();
+            try { video.load(); } catch (_) {}
             URL.revokeObjectURL(blobUrl);
         }
     }
@@ -4463,39 +4809,20 @@
                         : vTrack.samples.reduce((sum, s) => sum + s.duration, 0) / timescale;
 
                     let detector = null;
-                    let visX = 0;
-                    let visY = 0;
-                    let scanCanvas = null;
-                    let scanCtx = null;
-                    await decodeVideoFramesPass(vTrack, signal, async (frame) => {
+                    const scanCanvasState = { canvas: null, ctx: null, copyFailed: false };
+                    await decodeVideoFramesPass(vTrack, signal, async (frame, _index, passSignal) => {
                         if (!detector) {
-                            const visRect = frame.visibleRect;
-                            visX = Math.max(0, Math.floor(visRect?.x || 0));
-                            visY = Math.max(0, Math.floor(visRect?.y || 0));
-                            origW = visRect?.width || frame.codedWidth || frame.displayWidth || vTrack.width;
-                            origH = visRect?.height || frame.codedHeight || frame.displayHeight || vTrack.height;
+                            const { visW, visH } = readFrameVisibleBox(frame, vTrack.width, vTrack.height);
+                            origW = visW || vTrack.width;
+                            origH = visH || vTrack.height;
                             if ((frame.displayWidth && frame.displayWidth !== origW)
                                 || (frame.displayHeight && frame.displayHeight !== origH)) {
                                 throw new Error('当前 MP4 使用非 1:1 像素宽高比，无法按编码像素检边');
                             }
                             detector = createCropDetector(origW, origH, 24, 2);
                         }
-                        if (frame.format === 'I420' || frame.format === 'NV12' || frame.format === 'I420A') {
-                            const size = frame.allocationSize();
-                            const buf = new Uint8Array(size);
-                            const layout = await frame.copyTo(buf);
-                            detector.updateFromLuma(buf, layout[0].stride, layout[0].offset + visY * layout[0].stride + visX);
-                        } else {
-                            if (!scanCanvas) {
-                                scanCanvas = document.createElement('canvas');
-                                scanCanvas.width = origW;
-                                scanCanvas.height = origH;
-                                scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
-                            }
-                            scanCtx.drawImage(frame, 0, 0, origW, origH);
-                            detector.updateFromRgba(scanCtx.getImageData(0, 0, origW, origH).data);
-                        }
-                    });
+                        await scanVideoFrameLuma(frame, origW, origH, detector, scanCanvasState, passSignal);
+                    }, { retrySoftwareOnTimeout: false });
                     crop = detector ? detector.finish() : { x: 0, y: 0, w: origW, h: origH, cropped: false };
                     ensureGifFrameBudget(crop.w, crop.h, vTrack.samples.length);
 
@@ -4504,21 +4831,31 @@
                     cropCanvas.width = crop.w;
                     cropCanvas.height = crop.h;
                     const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+                    if (!cropCtx) throw new Error('无法创建 2D Canvas 上下文');
                     await decodeVideoFramesPass(vTrack, signal, async (frame, index) => {
                         const sample = presentationSamples[index] || presentationSamples[presentationSamples.length - 1];
                         cropCtx.drawImage(frame, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.w, crop.h);
                         rgbaFrames.push(new Uint8Array(cropCtx.getImageData(0, 0, crop.w, crop.h).data));
                         delaysCs.push(Math.max(2, Math.round(((sample?.presentationDuration || 1) / timescale) * 100)));
-                    });
+                    }, { retrySoftwareOnTimeout: false });
+                    if (!rgbaFrames.length) throw new Error('WebCodecs 未输出可编码的 GIF 视频帧');
                     usedWebCodecs = true;
                 }
             } catch (error) {
                 if (isAbortError(error) || error?.name === 'MediaLimitError'
                     || /帧数超过|样本总数过多/.test(error?.message || '')) throw error;
+                console.debug('[视频嗅探] WebCodecs GIF 解码失败或超时，自动降级到 <video> + <canvas>', error);
+                rgbaFrames = [];
+                delaysCs = [];
+                crop = null;
+                origW = 0;
+                origH = 0;
+                durationSec = 0;
             }
         }
 
         if (!usedWebCodecs) {
+            onStage?.('detecting');
             const decoded = await decodeFramesViaVideoElement(new Blob([arrayBuffer], { type: 'video/mp4' }), signal);
             ({ origW, origH, crop, rgbaFrames, delaysCs, durationSec } = decoded);
             onStage?.('encoding-gif');
@@ -4530,6 +4867,7 @@
             mime: 'image/gif',
             cropped: crop.cropped,
             reencoded: true,
+            decoderMode: usedWebCodecs ? 'webcodecs' : 'video-canvas',
             origW,
             origH,
             crop,
@@ -4548,6 +4886,7 @@
             return 'shared';
         } catch (error) {
             if (isAbortError(error) || error?.name === 'AbortError') return 'cancelled';
+            if (error?.name === 'NotAllowedError') return 'not-allowed';
             return 'unsupported';
         }
     }
@@ -4556,27 +4895,32 @@
         const blob = item?.readyProcessedBlob;
         const url = item?.readyProcessedUrl;
         const filename = item?.readyProcessedName;
-        if (!url || !blob) return;
+        if (!url || !blob) return 'missing';
         const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '';
         const isViaLike = /Via|Quark|UCBrowser|QQBrowser|MiuiBrowser/i.test(userAgent);
         if (isViaLike) {
             const shareResult = await shareBlobFile(blob, filename, '导出处理后的媒体文件');
             if (shareResult === 'shared') {
                 showToast(`已打开系统分享保存：${filename}`);
-                return;
+                return 'shared';
             }
             if (shareResult === 'cancelled') {
                 showToast('已取消保存');
-                return;
+                return 'cancelled';
+            }
+            if (shareResult === 'not-allowed' && automatic) {
+                showToast(`处理完成，请点击「保存结果」唤起系统保存：${filename}`);
+                return 'needs-gesture';
             }
         }
-        if (resources.get(item.url) !== item || item.readyProcessedUrl !== url) return;
+        if (resources.get(item.url) !== item || item.readyProcessedUrl !== url) return 'stale';
         try {
             triggerAnchorDownload(url, filename);
         } catch (error) {
             console.debug('[视频嗅探] 处理结果锚点下载失败', error);
         }
         if (!automatic) showToast(`已再次触发下载：${filename}`);
+        return 'downloaded';
     }
 
     async function exportProcessedMedia(item, mode = 'trim-mp4') {
@@ -4604,7 +4948,25 @@
             if (item.kind === 'hls' && item.readyDownloadBlob) {
                 sourceBuffer = await item.readyDownloadBlob.arrayBuffer();
             } else {
-                sourceBuffer = await requestMedia(item.url, '', controller.signal, false, maxBytes);
+                const fetchController = new AbortController();
+                const onOuterAbort = () => fetchController.abort();
+                controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+                let fetchTimedOut = false;
+                const fetchTimer = window.setTimeout(() => {
+                    fetchTimedOut = true;
+                    fetchController.abort();
+                }, MEDIA_EXPORT_FETCH_TIMEOUT_MS);
+                try {
+                    sourceBuffer = await requestMedia(item.url, '', fetchController.signal, false, maxBytes);
+                } catch (error) {
+                    if (fetchTimedOut && !controller.signal.aborted) {
+                        throw createTimeoutError('读取视频超时，请重试或改用直接下载');
+                    }
+                    throw error;
+                } finally {
+                    window.clearTimeout(fetchTimer);
+                    controller.signal.removeEventListener('abort', onOuterAbort);
+                }
             }
             if (controller.signal.aborted) throw createAbortError();
 
@@ -4637,8 +4999,17 @@
                 item.downloadMessage = `未检出固定黑边（${result.origW}×${result.origH}），已保存未经重编码的原始 MP4：${outputName}（原件未改动）。`;
             }
 
-            await saveProcessedDownload(item, true);
-            showToast(item.downloadMessage);
+            if (mediaExportTasks.get(item.url) === controller) mediaExportTasks.delete(item.url);
+            item.processState = '';
+            scheduleRender(false);
+
+            const saveOutcome = await saveProcessedDownload(item, true);
+            if (saveOutcome === 'needs-gesture') {
+                item.downloadMessage += ' 请点击「保存结果」唤起系统保存/分享。';
+                scheduleRender(false);
+            } else if (saveOutcome === 'downloaded') {
+                showToast(item.downloadMessage);
+            }
             return { outputName, result, blob };
         } catch (error) {
             if (isAbortError(error)) {

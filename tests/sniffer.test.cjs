@@ -696,3 +696,175 @@ test('metadata header uses ASCII percent-encoded update URLs and warns on legacy
     assert.deepEqual(drawCalls[0].slice(1), [20, 2, 600, 338, 0, 0, 300, 338]);
     assert.equal(outFrame.init.timestamp, 1000);
 });
+
+test('decodeVideoFramesPass drains frames concurrently during decode/flush without hardware pool deadlock', async () => {
+    const POOL_LIMIT = 4;
+    const TOTAL_SAMPLES = 24;
+    let activeFrames = 0;
+    let maxActiveFrames = 0;
+    let closedDecoder = false;
+
+    class PoolLimitedDecoder {
+        constructor(init) {
+            this._init = init;
+            this.state = 'unconfigured';
+            this.decodeQueueSize = 0;
+            this._pending = [];
+            this._listeners = new Set();
+            this._flushResolvers = [];
+        }
+        static async isConfigSupported() { return { supported: true }; }
+        addEventListener(type, fn) { if (type === 'dequeue') this._listeners.add(fn); }
+        removeEventListener(type, fn) { if (type === 'dequeue') this._listeners.delete(fn); }
+        configure() { this.state = 'configured'; }
+        decode(chunk) {
+            this.decodeQueueSize++;
+            this._pending.push(chunk);
+            this._pump();
+        }
+        _pump() {
+            while (this._pending.length > 0 && activeFrames < POOL_LIMIT) {
+                const chunk = this._pending.shift();
+                this.decodeQueueSize--;
+                for (const fn of this._listeners) fn();
+                activeFrames++;
+                maxActiveFrames = Math.max(maxActiveFrames, activeFrames);
+                const frame = {
+                    timestamp: chunk.timestamp,
+                    closed: false,
+                    close: () => {
+                        if (frame.closed) return;
+                        frame.closed = true;
+                        activeFrames--;
+                        setImmediate(() => this._pump());
+                    }
+                };
+                setImmediate(() => this._init.output(frame));
+            }
+            if (this._pending.length === 0 && this._flushResolvers.length > 0) {
+                const list = this._flushResolvers.splice(0);
+                for (const r of list) r();
+            }
+        }
+        flush() {
+            return new Promise(resolve => {
+                this._flushResolvers.push(resolve);
+                setImmediate(() => this._pump());
+            });
+        }
+        close() {
+            this.state = 'closed';
+            closedDecoder = true;
+        }
+    }
+
+    const a = load({
+        VideoDecoder: PoolLimitedDecoder,
+        EncodedVideoChunk: function MockChunk(init) { Object.assign(this, init); }
+    });
+    const rawBytes = new Uint8Array(TOTAL_SAMPLES * 4);
+    const track = {
+        codec: 'avc1.4d401e', width: 64, height: 64, timescale: 100,
+        description: new Uint8Array(8), rawBytes,
+        samples: Array.from({ length: TOTAL_SAMPLES }, (_, i) => ({
+            offset: i * 4, size: 4, pts: i * 4, dts: i * 4, duration: 4, isKey: i === 0
+        }))
+    };
+
+    const seen = [];
+    const count = await a.decodeVideoFramesPass(track, new AbortController().signal, async (_frame, idx) => {
+        await wait(2);
+        seen.push(idx);
+    }, { stallTimeoutMs: 1000, passTimeoutMs: 5000 });
+    assert.equal(count, TOTAL_SAMPLES);
+    assert.equal(seen.length, TOTAL_SAMPLES);
+    assert.ok(maxActiveFrames <= POOL_LIMIT, `exceeded surface pool: ${maxActiveFrames}`);
+    assert.equal(activeFrames, 0, 'all VideoFrames must be closed');
+    assert.equal(closedDecoder, true);
+});
+
+test('decodeVideoFramesPass bounds hung flush/isConfigSupported, supports immediate cancel, and handles copyTo fallback', async () => {
+    let closedCount = 0;
+    class HungFlushDecoder {
+        constructor(init) { this._init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; }
+        static async isConfigSupported() { return { supported: true }; }
+        configure() { this.state = 'configured'; }
+        decode() { this.decodeQueueSize++; }
+        flush() { return new Promise(() => {}); }
+        close() { this.state = 'closed'; closedCount++; }
+    }
+    const track = {
+        codec: 'avc1.4d401e', width: 64, height: 64, timescale: 100,
+        description: new Uint8Array(8), rawBytes: new Uint8Array(8),
+        samples: [{ offset: 0, size: 4, pts: 0, dts: 0, duration: 4, isKey: true }]
+    };
+
+    const a = load({
+        VideoDecoder: HungFlushDecoder,
+        EncodedVideoChunk: function MockChunk(init) { Object.assign(this, init); }
+    });
+
+    // 1. Bounded stall timeout
+    const t0 = Date.now();
+    await assert.rejects(
+        a.decodeVideoFramesPass(track, new AbortController().signal, async () => {}, {
+            allowSoftwareRetry: false, stallTimeoutMs: 120, passTimeoutMs: 1000
+        }),
+        err => err.name === 'TimeoutError'
+    );
+    assert.ok(Date.now() - t0 < 800, 'stall timeout must be bounded');
+    assert.equal(closedCount, 1);
+
+    // 2. Immediate abort while stalled
+    const ctrl = new AbortController();
+    setTimeout(() => ctrl.abort(), 30);
+    const t1 = Date.now();
+    await assert.rejects(
+        a.decodeVideoFramesPass(track, ctrl.signal, async () => {}, {
+            allowSoftwareRetry: false, stallTimeoutMs: 5000, passTimeoutMs: 5000
+        }),
+        err => err.name === 'AbortError'
+    );
+    assert.ok(Date.now() - t1 < 500, 'abort must resolve immediately');
+    assert.equal(closedCount, 2);
+
+    // 3. Partial WebCodecs without isConfigSupported fails cleanly
+    const partial = load({
+        VideoDecoder: function Stub() {},
+        EncodedVideoChunk: function MockChunk(init) { Object.assign(this, init); }
+    });
+    await assert.rejects(
+        partial.decodeVideoFramesPass(track, new AbortController().signal, async () => {}),
+        /不支持完整 WebCodecs/
+    );
+
+    // 4. scanVideoFrameLuma falls back to Canvas when frame.copyTo throws, and remembers failure
+    let copyAttempts = 0;
+    let drawCalls = 0;
+    const rgba = new Uint8ClampedArray(16 * 16 * 4);
+    rgba.fill(200);
+    const fakeDoc = {
+        title: 'fixture',
+        createElement: () => ({
+            width: 0, height: 0,
+            getContext: () => ({
+                drawImage: () => { drawCalls++; },
+                getImageData: () => ({ data: rgba })
+            })
+        })
+    };
+    const b = load({ document: fakeDoc });
+    const detector = b.createCropDetector(16, 16, 24, 2);
+    const canvasState = { canvas: null, ctx: null, copyFailed: false };
+    const badFrame = {
+        format: 'NV12', codedWidth: 16, codedHeight: 16,
+        visibleRect: { x: 0, y: 0, width: 16, height: 16 },
+        allocationSize: () => 384,
+        copyTo: async () => { copyAttempts++; throw new Error('GPU readback unsupported'); }
+    };
+    await b.scanVideoFrameLuma(badFrame, 16, 16, detector, canvasState, new AbortController().signal);
+    await b.scanVideoFrameLuma(badFrame, 16, 16, detector, canvasState, new AbortController().signal);
+    assert.equal(copyAttempts, 1, 'should not repeatedly fail copyTo after first fallback');
+    assert.equal(drawCalls, 2);
+    assert.deepEqual({ ...detector.finish() }, { x: 0, y: 0, w: 16, h: 16, cropped: false });
+});

@@ -109,6 +109,12 @@ FFmpeg 先等比缩放至覆盖目标区域（`scale` 的 `force_original_aspect
 
 X/React 在首屏水合或路由更新时可能移除注入到页面中的悬浮宿主节点，导致 Via 看不到脚本按钮，但脚本实例与媒体嗅探仍在运行。v1.2.12 增加宿主节点持久化：检测到节点被移除时自动重新挂载，不重复创建资源列表或面板状态。已在 `https://x.com/Miduowa/status/2135415634955825379?s=09` 的移动 Via UA 环境验证悬浮按钮恢复显示；`tests/ui-persistence-regression.cjs` 连续三次模拟 X 删除宿主节点，均成功重新挂载并打开封闭 Shadow DOM 面板。
 
+### GIF 解码死锁与 Via 保存修复（v1.2.13）
+
+针对 `https://x.com/Miduowa/status/2135415634955825379?s=09` 点击「下载 GIF」后一直停在「检测黑边中…」的问题：旧实现一次性喂入全部 98 个 H.264 chunk，且在 `decoder.flush()` 完成后才消费 `VideoFrame`，真实 GPU/Android MediaCodec 的表面池耗尽后会与 `flush()` 互相等待，形成永久死锁。v1.2.13 改为解码与 flush 期间并发消费并及时 `close()` 帧，限制解码背压，加入有限超时、取消、软件解码重试及 `<video>` + `<canvas>` 自动降级。
+
+同一帖子实测现已成功生成 `HaJmXIvbgAAAPtI.gif`（512×512、98 帧、3.92 秒）并调用 Via 系统分享；若耗时导致用户手势失效，面板会先显示「保存结果」，可用新鲜点击手势再次唤起保存。新增 `tests/gif-fallback-regression.cjs`，覆盖正常硬件解码、flush 卡死、解码错误、立即取消、自动分享被拒绝后手动保存及无 `navigator.share` 回退。
+
 ### 自动去黑边 · 本地 FFmpeg 兜底（v1.2.8 保留）
 
 部分视频源帧本身自带窄黑边（例如录制或裁剪偏移导致的顶部/四周固定暗条）。由于脚本的原始下载路径始终保留源站字节、不做自动转码，这类源帧固有黑边会原样保留在原始下载的 MP4 中；而外部播放器因画面比例不一致产生的留空仍由外部播放器自身控制，需在对应播放器内切换缩放/铺满或使用「适配外部播放器」。
@@ -159,6 +165,7 @@ node --test tests/sniffer.test.cjs
 node tests/tapdl-regression.cjs
 node tests/metadata-regression.cjs
 node tests/ui-persistence-regression.cjs
+node tests/gif-fallback-regression.cjs
 node tests/player-regression.cjs
 node tests/trim-regression.cjs
 node tests/bench.cjs
@@ -180,6 +187,7 @@ node tests/media.cjs tests/.local/baseline.mp4 tests/.local/current.mp4
 
 ## 版本
 
+- `1.2.13` - 修复 X GIF 在真实 GPU/Android MediaCodec 表面池耗尽时卡死「检测黑边中…」的问题；解码/flush 并发消费帧并限制背压，加入超时、取消、软件解码重试与 `<video>` + `<canvas>` 自动降级；Via 自动分享受手势限制时提供可用的「保存结果」。
 - `1.2.12` - 修复 X/React 首屏水合或路由更新移除悬浮宿主节点、导致 Via 看不到脚本按钮的问题；节点被删除时自动重新挂载，新增真实 X 帖子验证与 `tests/ui-persistence-regression.cjs` 连续删除/重挂载回归。
 - `1.2.11` - 补齐纯 H.264 VUI SAR 与 `tkhd` 显示尺寸保留、基于 `frame.visibleRect` 检边/裁切及非 YUV 帧 Canvas 兜底 SAR 坐标换算；`@updateURL`/`@downloadURL` 改用 ASCII 百分号编码，面板底部显示版本号并检测旧版重复脚本实例；升级 `tests/metadata-regression.cjs` 为真实 Edge UI 下载全链路回归。
 - `1.2.10` - 修复部分 X GIF 因非 1:1 SAR 或 `tkhd` 旋转/变换矩阵而被「去黑边 MP4」拒绝的问题；现在导出会保留原始 `pasp` 与矩阵，新增真实 Edge 元数据回归 `tests/metadata-regression.cjs`。

@@ -42,7 +42,7 @@ async function main() {
             await page.waitForFunction(() => document.querySelector('[data-video-resource-sniffer]'));
         }
         const version = await page.evaluate(() => document.querySelector('[data-video-resource-sniffer]').dataset.version);
-        assert.equal(version, '1.2.12');
+        assert.equal(version, '1.2.13');
 
         const rect = await page.evaluate(() => document.querySelector('[data-video-resource-sniffer]').getBoundingClientRect().toJSON());
         assert.ok(rect.width > 0 && rect.height > 0, 'FAB host must be visible');
@@ -64,7 +64,7 @@ async function main() {
         if (exceptionDetails) throw new Error(exceptionDetails.exception.description);
         assert.equal(result.value, true, 'FAB click must open the dialog after host remount');
         assert.deepEqual(errors, []);
-        console.log('[PASS] Via FAB survives three X/React-style host removals, reports v1.2.12, and opens the closed-shadow dialog');
+        console.log('[PASS] Via FAB survives three X/React-style host removals, reports v1.2.13, and opens the closed-shadow dialog');
         console.log('ALL UI PERSISTENCE REGRESSION CHECKS PASSED');
     } finally {
         await browser.close();
